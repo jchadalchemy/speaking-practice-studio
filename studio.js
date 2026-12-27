@@ -1,0 +1,755 @@
+/* Speaking Practice Studio. See DESIGN NOTES at the top of index.html. */
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  function h(tag, a, kids) {
+    var e = document.createElement(tag);
+    if (a) for (var k in a) {
+      if (a[k] == null) continue;
+      if (k === "text") e.textContent = a[k];
+      else if (k === "class") e.className = a[k];
+      else if (k.slice(0, 2) === "on") e.addEventListener(k.slice(2), a[k]);
+      else e.setAttribute(k, a[k]);
+    }
+    (kids || []).forEach(function (c) { if (c != null) e.append(c); });
+    return e;
+  }
+  function fmt(s) { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); }
+  function sgn(s) { s = Math.round(s); return (s > 0 ? "+" : s < 0 ? "−" : "±") + fmt(Math.abs(s)); }
+  function band(r) { return r < 0.9 ? "x-g" : r <= 1.1 ? "x-a" : "x-r"; }
+  function uid(p) { return p + "-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
+  var MODES = { full: "Full script", kw: "Keywords only", first: "First word per beat", blank: "Blank" };
+
+  /* ---------- Seed script (verbatim) ---------- */
+  var SEED = {
+    id: "leadr-pitch-day", title: "Leadr Pitch Day (final, Dec 16 2026)", target: 180,
+    paragraphs: [
+      "\"You have no value to offer.\"",
+      "Some of you have heard those words. The rest of you will. From a boss... from a spouse... or from your own head at three in the morning.",
+      "For an extraordinary number of people, that's the worst day of their life.",
+      "I know that day. From both sides of the table.",
+      "For thirty-five years, I've led people. Which means I've been the one in the room delivering that news. And I've been the one sitting across from it.",
+      "I heard it at home too... from the person who'd promised me forever. Twice.",
+      "So I don't talk about this from a stage, looking down. I talk about it from the chair.",
+      "Right now, with AI rewriting work... that chair is getting crowded. I help businesses adopt AI... so I see exactly who it's coming for.",
+      "It's the fifty-two-year-old who gave them twenty-five years... and got a fifteen-minute call. \"You're no longer needed.\"",
+      "It's the one so good at their job that every new opportunity goes to someone else... because nobody can picture them doing anything different.",
+      "It's the new grad, back in their old bedroom. A hundred and forty applications. Rejected in seconds... by a machine. And a quiet thought that starts to sound like the truth... if they decided that fast, maybe they're right.",
+      "And it follows them home. The spouse who stops seeing them. The friends who stop calling.",
+      "Everyone in that chair faces the same choice.",
+      "Stay down... shame, distance, a house that goes quiet, and a person who starts to believe they really don't have value.",
+      "Or stand up... stop waiting for permission, build something new from what was always there... and find out the worst day was the start of something... maybe even the start of their best days ever.",
+      "What decides it? It isn't luck, and it isn't the market. It's a choice... and it's a lot easier to make with someone beside you.",
+      "I've watched people walk out of that chair and into new careers, new businesses... and lives they like better than the one they lost.",
+      "That's my work now. Being that someone... for them, and for the people around them, at work and at home.",
+      "Give me a stage, a page, or a microphone... and I'll still be talking from the chair... to someone who's been told they have no value.",
+      "By the time I'm done, they'll know they don't just have value... they have value no one else in the world can offer.",
+      "And they'll get up out of that chair.",
+      "I'm Jay Cappis."
+    ],
+    beats: [
+      { name: "Hook", start: 0, target: 21 },
+      { name: "Both sides of the table", start: 3, target: 28 },
+      { name: "The crowded chair", start: 7, target: 49 },
+      { name: "The choice", start: 12, target: 38 },
+      { name: "The close", start: 16, target: 44 }
+    ]
+  };
+
+  /* ---------- Text ---------- */
+  var STOPW = "a an the and or but so of to in on at by for from with as is are was were be been being it its it's this that these those i i'm i've i'll me my you your you're we our they they'll they're them their he she his her who who's who'd what which there here do does did just than then too very can will would could should have has had if into out up about all also".split(" ");
+  var STOP = new Set(STOPW), STOPSUB = new Set(STOPW.map(function (w) { return w.replace(/'/g, ""); }));
+  var ONES = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(" ");
+  var TENS = "  twenty thirty forty fifty sixty seventy eighty ninety".split(" ");
+  function nw(n) {
+    if (n < 20) return [ONES[n]];
+    if (n < 100) return [TENS[Math.floor(n / 10)]].concat(n % 10 ? [ONES[n % 10]] : []);
+    if (n < 1000) return (n < 200 ? [] : [ONES[Math.floor(n / 100)]]).concat(["hundred"], n % 100 ? ["and"].concat(nw(n % 100)) : []);
+    if (n < 1e6) return nw(Math.floor(n / 1000)).concat(["thousand"], n % 1000 ? nw(n % 1000) : []);
+    return [String(n)];
+  }
+  function simple(w) { return w.toLowerCase().replace(/[’‘]/g, "'").replace(/[^a-z0-9'\- ]/g, ""); }
+  function norm(w) {
+    var out = [];
+    simple(w).replace(/'/g, "").split(/[-\s]+/).forEach(function (p) {
+      if (!p) return;
+      if (/^\d+$/.test(p)) out = out.concat(nw(parseInt(p, 10)));
+      else out.push(p);
+    });
+    return out;
+  }
+  function lev(a, b) {
+    var d = [], i, j;
+    for (i = 0; i <= b.length; i++) d[i] = i;
+    for (i = 1; i <= a.length; i++) {
+      var prev = d[0]; d[0] = i;
+      for (j = 1; j <= b.length; j++) { var t = d[j]; d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1)); prev = t; }
+    }
+    return d[b.length];
+  }
+  function sim(a, b) {
+    if (a === b) return true;
+    var m = Math.min(a.length, b.length), M = Math.max(a.length, b.length);
+    if (m < 4 || M - m > 2) return false;
+    return lev(a, b) <= (M >= 7 ? 2 : 1);
+  }
+  function beatOf(script, pi) { var b = 0; script.beats.forEach(function (bt, i) { if (pi >= bt.start) b = i; }); return b; }
+  function build(script) {
+    var toks = [], E = [], sent = 0, lastBeat = -1;
+    script.paragraphs.forEach(function (text, pi) {
+      var b = beatOf(script, pi);
+      text.split(/\s+/).filter(Boolean).forEach(function (chunk) {
+        chunk.split(/(\.\.\.|…)/).forEach(function (part) {
+          if (!part) return;
+          var prev = toks[toks.length - 1];
+          if (part === "..." || part === "…") { if (prev && prev.para === pi) prev.pause = true; return; }
+          if (!/[a-z0-9]/i.test(part)) { if (prev && prev.para === pi) prev.w += part; return; }
+          var t = { i: toks.length, w: part, para: pi, beat: b, subs: norm(part), sw: STOP.has(simple(part)), pause: false, sent: sent, s0: E.length, f: b !== lastBeat };
+          lastBeat = b;
+          t.subs.forEach(function (s) { E.push({ s: s, t: t.i }); });
+          toks.push(t);
+          if (/[.?!]["'”]?$/.test(part)) sent++;
+        });
+      });
+      if (toks.length && toks[toks.length - 1].sent === sent) sent++;
+    });
+    return { toks: toks, E: E };
+  }
+  function wordCount(text) { return text.replace(/\.\.\.|…/g, " ").split(/\s+/).filter(function (w) { return /[a-z0-9]/i.test(w); }).length; }
+
+  /* ---------- Store ---------- */
+  var Store = { mode: "local", scripts: [], takes: [], audio: {} };
+  function note(msg) { $("store-note").textContent = msg || ""; }
+  function errMsg(e) {
+    var c = e && e.code;
+    return c === "not_viewer" ? "You can look at this page but not save to it." :
+      c === "sign_in" ? "Sign in to Hark to save." :
+      c === "rate_limited" ? "Too many saves in the last minute; try again in a moment." :
+      c === "daily_limit" ? "This page has reached its limit for today." :
+      c === "timeout" ? "Saving timed out; try again." : "Saving failed; try again.";
+  }
+  function lsGet(k) { try { return JSON.parse(localStorage.getItem(k) || "null"); } catch (e) { return null; } }
+  function lsSave() {
+    if (Store.mode !== "local") return;
+    try { localStorage.setItem("sps-scripts", JSON.stringify(Store.scripts)); localStorage.setItem("sps-takes", JSON.stringify(Store.takes)); }
+    catch (e) { note("This browser could not store more takes. Delete some old ones in History."); }
+  }
+  function applyData(d) { if (d && d.scripts) { Store.scripts = d.scripts; Store.takes = d.takes || []; ensureSeed(); } }
+  function ensureSeed() { if (!Store.scripts.some(function (s) { return s.id === SEED.id; })) Store.scripts.unshift(clone(SEED)); }
+  async function storeInit() {
+    var app = window.Hark && window.Hark.app;
+    if (app) {
+      try {
+        var r = await app.load();
+        if (r.outcome === "saved" && r.data && r.data.isOwner) {
+          Store.mode = "app"; applyData(r.data);
+          if (!r.data.scripts.some(function (s) { return s.id === SEED.id; })) persist("save_script", { id: SEED.id, data: scriptData(SEED) });
+        }
+      } catch (e) { note(errMsg(e)); }
+    }
+    if (Store.mode === "local") {
+      Store.scripts = lsGet("sps-scripts") || []; Store.takes = lsGet("sps-takes") || [];
+      note(app ? "Only the page's owner saves to the studio; your takes stay in this browser." : "Takes are saved in this browser. Open this page in Hark to keep them with the page.");
+    } else note("Scripts and takes are saved with this page. Recorded audio plays back this session only.");
+    ensureSeed();
+  }
+  function scriptData(s) { return { title: s.title, target: s.target, paragraphs: s.paragraphs, beats: s.beats }; }
+  async function persist(action, input) {
+    if (Store.mode !== "app") { lsSave(); return true; }
+    try {
+      var r = await window.Hark.app.run(action, input);
+      if (r.outcome === "refused") { note(r.refusal); return false; }
+      if (r.outcome === "saved") applyData(r.data);
+      return true;
+    } catch (e) {
+      note(errMsg(e));
+      try { var l = await window.Hark.app.load(); if (l.outcome === "saved") applyData(l.data); } catch (x) { /* keep what we have */ }
+      return false;
+    }
+  }
+  function getScript(id) { return Store.scripts.find(function (s) { return s.id === id; }) || Store.scripts[0]; }
+
+  /* ---------- Tabs ---------- */
+  var tab = "rehearse";
+  function show(name) {
+    tab = name;
+    document.querySelectorAll(".x-tab").forEach(function (b) { b.setAttribute("aria-selected", b.dataset.tab === name ? "true" : "false"); });
+    ["rehearse", "report", "history", "library", "roadmap"].forEach(function (n) { $(n).hidden = n !== name; });
+    if (name === "history") renderHistory();
+    if (name === "library") renderLibrary();
+    window.scrollTo(0, 0);
+  }
+  document.querySelectorAll(".x-tab").forEach(function (b) { b.addEventListener("click", function () { show(b.dataset.tab); b.blur(); }); });
+
+  /* ---------- Banner ---------- */
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  function banner(why) { $("banner").hidden = false; $("banner-why").textContent = why || ""; }
+  function checkMic() {
+    if (!SR) return banner("This browser has no speech recognition here.");
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) return banner("The microphone is not available in this view.");
+    if (document.featurePolicy && document.featurePolicy.allowsFeature && !document.featurePolicy.allowsFeature("microphone")) return banner("This embedded preview does not allow the microphone.");
+    if (navigator.permissions && navigator.permissions.query) navigator.permissions.query({ name: "microphone" }).then(function (p) { if (p.state === "denied") banner("Microphone permission is blocked for this view."); }).catch(function () {});
+  }
+
+  /* ---------- Rehearse ---------- */
+  var cfg = lsGet("sps-cfg") || {};
+  var R = { scriptId: cfg.scriptId || SEED.id, mode: cfg.mode || "full", fs: cfg.fs || 40 };
+  function saveCfg() { try { localStorage.setItem("sps-cfg", JSON.stringify({ scriptId: R.scriptId, mode: R.mode, fs: R.fs })); } catch (e) { /* ignore */ } }
+  var L = null; // live take state
+  var P = null; // prompter build for the selected script
+
+  function fillScriptSelect() {
+    var sel = $("script-sel"); sel.innerHTML = "";
+    Store.scripts.forEach(function (s) { sel.append(h("option", { value: s.id, text: s.title })); });
+    if (!Store.scripts.some(function (s) { return s.id === R.scriptId; })) R.scriptId = Store.scripts[0].id;
+    sel.value = R.scriptId;
+  }
+  function renderPrompter() {
+    var S = getScript(R.scriptId), pr = $("prompter");
+    P = build(S); P.S = S; P.beatEls = [];
+    pr.innerHTML = ""; pr.className = "x-prompter x-mode-" + R.mode;
+    var ti = 0;
+    S.paragraphs.forEach(function (text, pi) {
+      S.beats.forEach(function (b, bi) { if (b.start === pi) { var e = h("p", { class: "x-bn", text: b.name }); P.beatEls[bi] = e; pr.append(e); } });
+      var p = h("p");
+      while (ti < P.toks.length && P.toks[ti].para === pi) {
+        var t = P.toks[ti];
+        t.el = h("span", { class: "x-w" + (t.sw ? " sw" : "") + (t.f ? " f" : ""), text: t.w });
+        p.append(t.el, " ");
+        if (t.pause) p.append(h("span", { class: "x-pz", "aria-label": "pause", text: "⋯" }), " ");
+        ti++;
+      }
+      pr.append(p);
+    });
+    var strip = $("strip"); strip.innerHTML = "";
+    S.beats.forEach(function (b) { var s = h("span", null, [h("i")]); s.style.flex = String(Math.max(1, b.target)); strip.append(s); });
+    $("stage").style.setProperty("--x-fs", R.fs + "px");
+    $("blankname").hidden = R.mode !== "blank";
+    setClocks(0, 0, 0);
+    pr.scrollTop = 0;
+    if (P.toks[0]) { P.toks[0].el.classList.add("c"); }
+  }
+  function setClock(id, s, target) {
+    var c = $(id); c.firstChild.nodeValue = fmt(s) + " "; c.lastChild.textContent = "/ " + fmt(target);
+    c.classList.remove("x-g", "x-a", "x-r"); if (s > 0) c.classList.add(band(s / Math.max(1, target)));
+  }
+  function setClocks(total, beat, bs) {
+    var S = P.S, b = S.beats[beat] || S.beats[0];
+    setClock("clk-total", total, S.target);
+    setClock("clk-beat", bs, b.target);
+    $("beat-name").textContent = (beat + 1) + " of " + S.beats.length + " · " + b.name;
+    $("blankname").textContent = b.name;
+  }
+
+  function step(E, p, w) {
+    var sw = STOPSUB.has(w), win = sw ? 3 : 25, j;
+    for (j = p; j < Math.min(E.length, p + win); j++) if (sim(E[j].s, w)) return { k: "f", j: j };
+    if (!sw) for (j = p - 1; j >= Math.max(0, p - 8); j--) if (sim(E[j].s, w)) return { k: "b", j: j };
+    return { k: "a" };
+  }
+  function heard(raw, t) {
+    var subs = norm(raw), tok = -1, ins = L.p < L.E.length ? L.E[L.p].t : L.toks.length;
+    subs.forEach(function (w) {
+      var r = step(L.E, L.p, w);
+      if (r.k === "a") return;
+      if (r.k === "f") { for (var j = L.p; j < r.j; j++) if (L.m[j] !== 1) L.m[j] = 2; }
+      else if (!L.inRestart) { L.restarts++; L.inRestart = true; }
+      if (r.k === "f") L.inRestart = false;
+      L.m[r.j] = 1; if (L.mt[r.j] == null) L.mt[r.j] = t;
+      L.p = r.j + 1;
+      var ti = L.E[r.j].t; if (tok < 0) tok = ti;
+      var b = L.toks[ti].beat; if (L.enter[b] == null) L.enter[b] = t;
+    });
+    L.spoken.push([raw, Math.round(t), tok, tok < 0 ? ins : -1]);
+  }
+  function tentative(items) {
+    var p = L.p, set = {};
+    items.forEach(function (it) { norm(it[0]).forEach(function (w) { var r = step(L.E, p, w); if (r.k === "f") { set[L.E[r.j].t] = 1; p = r.j + 1; } }); });
+    return { p: p, set: set };
+  }
+  function tokState(t, m) {
+    var n = 0, k = 0;
+    for (var j = t.s0; j < t.s0 + t.subs.length; j++) { if (m[j] === 1) n++; else if (m[j] === 2) k++; }
+    return n > 0 && n * 2 >= t.subs.length ? 1 : (k > 0 || n > 0) ? 2 : 0;
+  }
+  function curBeat() { var c = 0; L.enter.forEach(function (v, i) { if (v != null) c = i; }); return c; }
+  function paint() {
+    var tv = tentative(L.interim), cur = tv.p < L.E.length ? L.E[tv.p].t : -1;
+    L.toks.forEach(function (t) {
+      var st = tokState(t, L.m), c = "x-w" + (t.sw ? " sw" : "") + (t.f ? " f" : "");
+      if (st === 1) c += " s"; else if (tv.set[t.i]) c += " t"; else if (st === 2) c += " k";
+      if (t.i === cur) c += " c";
+      if (t.el.className !== c) t.el.className = c;
+    });
+    if (cur !== L.lastCur) { L.lastCur = cur; center(cur); }
+    var last = L.spoken.slice(-10).map(function (s) { return s[0]; }).concat(L.interim.map(function (i) { return i[0]; }));
+    $("heard").textContent = last.length ? "Heard: " + last.slice(-16).join(" ") : "Listening…";
+  }
+  function center(ti) {
+    var pr = $("prompter"), t = L ? L.toks[ti] : P.toks[ti];
+    if (!t) return;
+    var target = t.el.offsetParent ? t.el : P.beatEls[t.beat];
+    if (!target) return;
+    var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    pr.scrollTo({ top: target.offsetTop - pr.clientHeight / 2 + target.offsetHeight / 2, behavior: reduce ? "auto" : "smooth" });
+  }
+  function tick() {
+    if (!L) return;
+    var now = performance.now() - L.t0, cb = curBeat(), S = L.S;
+    var bs = (now - L.enter[cb]) / 1000;
+    setClocks(now / 1000, cb, bs);
+    var segs = $("strip").children;
+    S.beats.forEach(function (b, i) {
+      var a = 0;
+      if (i < cb && L.enter[i] != null) { var nx = L.enter.findIndex(function (v, k) { return k > i && v != null; }); a = ((nx >= 0 ? L.enter[nx] : now) - L.enter[i]) / 1000; }
+      else if (i === cb) a = bs;
+      var bar = segs[i] && segs[i].firstChild; if (!bar) return;
+      bar.style.width = Math.min(100, (a / Math.max(1, b.target)) * 100) + "%";
+      bar.className = a > 0 ? band(a / Math.max(1, b.target)) : "";
+    });
+  }
+  function setStartBtn(running) { $("start").textContent = running ? "Stop (Esc)" : "Start"; }
+
+  async function start() {
+    if (L && (L.running || L.counting)) return;
+    if (!SR || !navigator.mediaDevices || !window.MediaRecorder) { banner("Speech recognition or the microphone is unavailable here."); return; }
+    var stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch (e) { banner(e && e.name === "NotAllowedError" ? "Microphone permission was blocked." : "No microphone could be opened."); return; }
+    renderPrompter();
+    var S = P.S;
+    L = { S: S, toks: P.toks, E: P.E, p: 0, m: new Uint8Array(P.E.length), mt: [], spoken: [], interim: [], seen: {}, done: {}, enter: [0],
+      restarts: 0, sess: 0, counting: true, running: false, stream: stream, chunks: [], mode: R.mode, lastCur: 0 };
+    setStartBtn(true);
+    var cd = $("countdown"), n = 3; cd.hidden = false; cd.textContent = "3";
+    L.cdTimer = setInterval(function () {
+      n--;
+      if (n > 0) { cd.textContent = String(n); return; }
+      clearInterval(L.cdTimer); cd.hidden = true; begin();
+    }, 800);
+  }
+  function begin() {
+    L.counting = false; L.running = true; L.t0 = performance.now();
+    try { L.rec = new MediaRecorder(L.stream); L.rec.ondataavailable = function (e) { if (e.data && e.data.size) L.chunks.push(e.data); }; L.rec.start(1000); } catch (e) { L.rec = null; }
+    listen();
+    L.timer = setInterval(tick, 200);
+    paint();
+  }
+  function listen() {
+    var live = L, sr = new SR();
+    sr.continuous = true; sr.interimResults = true; sr.lang = "en-US";
+    var sess = ++live.sess;
+    sr.onresult = function (ev) {
+      if (live.closed) return;
+      var now = performance.now() - live.t0, interim = [];
+      for (var i = 0; i < ev.results.length; i++) {
+        var r = ev.results[i], key = sess + ":" + i, words = r[0].transcript.trim().split(/\s+/).filter(Boolean);
+        var seen = live.seen[key] || (live.seen[key] = []);
+        for (var k = 0; k < words.length; k++) if (seen[k] == null) seen[k] = now;
+        if (r.isFinal) { if (!live.done[key]) { live.done[key] = 1; words.forEach(function (w, k) { heard(w, seen[k] != null ? seen[k] : now); }); } }
+        else words.forEach(function (w, k) { interim.push([w, seen[k]]); });
+      }
+      live.interim = interim; paint();
+    };
+    sr.onerror = function (e) {
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") { live.fatal = true; banner("Speech recognition was blocked in this view."); }
+    };
+    sr.onend = function () {
+      if (live.running && !live.fatal) { try { listen(); } catch (x) { /* give up quietly */ } }
+      else if (live.onEnd) live.onEnd();
+    };
+    live.sr = sr;
+    try { sr.start(); } catch (e) { live.fatal = true; banner("Speech recognition could not start here."); }
+  }
+  function stop() {
+    if (!L) return;
+    if (L.counting) { clearInterval(L.cdTimer); $("countdown").hidden = true; L.stream.getTracks().forEach(function (t) { t.stop(); }); L = null; setStartBtn(false); renderPrompter(); return; }
+    if (!L.running) return;
+    var live = L, endT = performance.now() - live.t0, finished = false;
+    live.running = false; clearInterval(live.timer); setStartBtn(false);
+    function fin() {
+      if (finished) return; finished = true; live.closed = true;
+      live.interim.forEach(function (it) { heard(it[0], it[1] != null ? it[1] : endT); }); live.interim = [];
+      finalize(live, endT);
+    }
+    live.onEnd = fin;
+    try { live.sr.stop(); } catch (e) { /* already stopped */ }
+    setTimeout(fin, 1500);
+    if (live.rec && live.rec.state !== "inactive") {
+      live.rec.onstop = function () {
+        var url = URL.createObjectURL(new Blob(live.chunks, { type: live.rec.mimeType || "audio/webm" }));
+        live.audioUrl = url; if (live.takeId) { Store.audio[live.takeId] = url; var a = $("rp-audio"); if (a && a.dataset.take === live.takeId) a.src = url; }
+      };
+      live.rec.stop();
+    }
+    live.stream.getTracks().forEach(function (t) { t.stop(); });
+  }
+  function nudge(key) {
+    if (!L || !L.running) return;
+    var cur = L.p < L.E.length ? L.E[L.p].t : L.toks.length - 1, t = cur, toks = L.toks;
+    if (key === "ArrowRight") t = Math.min(toks.length - 1, cur + 1);
+    else if (key === "ArrowLeft") t = Math.max(0, cur - 1);
+    else if (key === "ArrowDown") { var pa = toks[cur].para; t = toks.findIndex(function (x) { return x.para > pa; }); if (t < 0) t = toks.length - 1; }
+    else if (key === "ArrowUp") { var pb = toks[cur].para, first = toks.findIndex(function (x) { return x.para === pb; }); t = first < cur ? first : Math.max(0, toks.findIndex(function (x) { return x.para === toks[Math.max(0, first - 1)].para; })); }
+    L.p = toks[t].s0;
+    var b = toks[t].beat; if (L.enter[b] == null) L.enter[b] = performance.now() - L.t0;
+    paint();
+  }
+
+  /* ---------- Finalize a take ---------- */
+  var FILL1 = { um: "um", umm: "um", uh: "uh", uhh: "uh", er: "er", erm: "er", ah: "ah", like: "like", basically: "basically", actually: "actually" };
+  function countFillers(spoken) {
+    var f = {}, total = 0;
+    function add(k) { f[k] = (f[k] || 0) + 1; total++; }
+    for (var i = 0; i < spoken.length; i++) {
+      if (spoken[i][2] >= 0) continue;
+      var w = simple(spoken[i][0]).replace(/'/g, ""), nx = spoken[i + 1] && spoken[i + 1][2] < 0 ? simple(spoken[i + 1][0]) : "";
+      if (w === "you" && nx === "know") { add("you know"); i++; }
+      else if (w === "i" && nx === "mean") { add("I mean"); i++; }
+      else if (FILL1[w]) add(FILL1[w]);
+    }
+    return { f: f, total: total };
+  }
+  function finalize(live, endT) {
+    var toks = live.toks, S = live.S, total = endT / 1000;
+    var marks = toks.map(function (t) { var s = tokState(t, live.m); return s === 1 ? "s" : s === 2 ? "k" : "-"; }).join("");
+    var times = toks.map(function (t) { var best = null; for (var j = t.s0; j < t.s0 + t.subs.length; j++) if (live.m[j] === 1 && live.mt[j] != null && (best == null || live.mt[j] < best)) best = live.mt[j]; return best == null ? null : Math.round(best); });
+    var starts = S.beats.map(function (b, bi) {
+      if (bi === 0) return 0;
+      var m = null; toks.forEach(function (t, i) { if (t.beat === bi && marks[i] === "s" && times[i] != null && (m == null || times[i] < m)) m = times[i]; }); return m;
+    });
+    var beats = S.beats.map(function (b, bi) {
+      var st = starts[bi]; if (st == null) return { name: b.name, target: b.target, actual: 0, words: 0 };
+      var en = endT; for (var k = bi + 1; k < starts.length; k++) if (starts[k] != null) { en = starts[k]; break; }
+      var words = live.spoken.filter(function (s) { return s[1] >= st && s[1] < en; }).length;
+      return { name: b.name, target: b.target, actual: Math.round((en - st) / 100) / 10, words: words };
+    });
+    var pz = { honored: 0, total: 0 };
+    toks.forEach(function (t, i) { if (t.pause && toks[i + 1]) { pz.total++; if (times[i] != null && times[i + 1] != null && times[i + 1] - times[i] >= 500) pz.honored++; } });
+    var fl = countFillers(live.spoken), spokenN = marks.split("").filter(function (c) { return c === "s"; }).length;
+    var take = {
+      id: uid("t"), scriptId: S.id, scriptTitle: S.title, date: new Date().toISOString(), mode: live.mode, target: S.target,
+      total: Math.round(total * 10) / 10, wpm: total > 0 ? Math.round(live.spoken.length / (total / 60)) : 0,
+      accuracy: toks.length ? Math.round((spokenN / toks.length) * 100) : 0, fillers: fl.f, fillerTotal: fl.total,
+      restarts: live.restarts, pauses: pz, beats: beats, marks: marks, times: times, spoken: live.spoken,
+      snap: { paragraphs: S.paragraphs, beats: S.beats }
+    };
+    live.takeId = take.id; if (live.audioUrl) Store.audio[take.id] = live.audioUrl;
+    L = null;
+    Store.takes.unshift(take);
+    renderReport(take); show("report"); renderPrompter();
+    persist("save_take", { id: take.id, script_id: S.id, data: takeData(take) });
+  }
+  function takeData(t) { var d = Object.assign({}, t); delete d.id; delete d.scriptId; delete d.created; return d; }
+
+  /* ---------- Report ---------- */
+  function stat(fig, label) { return h("div", { class: "stat" }, [h("span", { class: "stat__fig", text: fig }), h("span", { class: "stat__label", text: label })]); }
+  function lamp(r) { return h("span", { class: "x-lamp " + band(r), "aria-hidden": "true" }); }
+  function copyText(text, btn) {
+    var done = function () { btn.textContent = "Copied"; setTimeout(function () { btn.textContent = "Copy my phrasing"; }, 1600); };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, function () { fallbackCopy(text); done(); });
+    else { fallbackCopy(text); done(); }
+  }
+  function fallbackCopy(text) { var t = h("textarea"); t.value = text; document.body.append(t); t.select(); try { document.execCommand("copy"); } catch (e) { /* ignore */ } t.remove(); }
+  function renderReport(take) {
+    var B = build(take.snap), toks = B.toks, marks = take.marks || "", body = $("rp-body");
+    var d = new Date(take.date);
+    $("rp-eyebrow").textContent = take.scriptTitle + " · " + d.toLocaleString() + " · " + (MODES[take.mode] || take.mode);
+    var over = take.total - take.target;
+    $("rp-title").textContent = fmt(take.total) + " against " + fmt(take.target) + " (" + sgn(over) + "), " + take.accuracy + "% of the words.";
+    body.hidden = false; body.innerHTML = "";
+
+    body.append(h("section", { class: "stats" }, [
+      stat(fmt(take.total), "Total vs " + fmt(take.target)), stat(String(take.wpm), "Words per minute"),
+      stat(take.accuracy + "%", "Script words spoken"), stat(String(take.fillerTotal), "Fillers")
+    ]));
+
+    var audio = h("audio", { id: "rp-audio", controls: "", "data-take": take.id });
+    if (Store.audio[take.id]) audio.src = Store.audio[take.id];
+    body.append(h("div", { class: "x-row" }, [audio]),
+      h("p", { class: "fineprint", text: Store.audio[take.id] ? "Audio is kept for this session only; transcript and timings are saved." : "No audio for this take: recordings play back only in the session they were made." }));
+
+    // per-beat table
+    var rows = take.beats.map(function (b) {
+      var r = b.actual / Math.max(1, b.target), wpm = b.actual > 0 ? Math.round(b.words / (b.actual / 60)) : 0;
+      return h("tr", null, [h("th", { scope: "row", text: b.name }), h("td", { class: "num", text: fmt(b.target) }),
+        h("td", { class: "num" }, b.actual > 0 ? [lamp(r), fmt(b.actual)] : ["–"]),
+        h("td", { class: b.actual > 0 ? "num" : "muted", text: b.actual > 0 ? sgn(b.actual - b.target) : "not reached" }),
+        h("td", { class: "num", text: b.actual > 0 ? String(wpm) : "–" })]);
+    });
+    rows.push(h("tr", { class: "is-highlight" }, [h("th", { scope: "row", text: "Total" }), h("td", { class: "num", text: fmt(take.target) }),
+      h("td", { class: "num" }, [lamp(take.total / Math.max(1, take.target)), fmt(take.total)]), h("td", { class: "num", text: sgn(over) }), h("td", { class: "num", text: String(take.wpm) })]));
+    body.append(h("h3", { text: "Beat by beat" }), h("div", { class: "table-wrap" }, [h("table", null, [
+      h("thead", null, [h("tr", null, ["Beat", "Target", "Actual", "Delta", "WPM"].map(function (c) { return h("th", { scope: "col", text: c }); }))]),
+      h("tbody", null, rows)])]),
+      h("p", { class: "fineprint", text: "Green is under 90% of the beat's target, amber 90 to 110%, red over 110%." }));
+
+    // fillers, restarts, pauses
+    var fr = Object.keys(take.fillers || {}).map(function (k) { return h("div", { class: "row" }, [h("dt", { text: "“" + k + "”" }), h("dd", { text: String(take.fillers[k]) })]); });
+    if (!fr.length) fr.push(h("div", { class: "row" }, [h("dt", { text: "No fillers heard" }), h("dd", { text: "0" })]));
+    fr.push(h("div", { class: "row" }, [h("dt", null, ["Restarts ", h("small", { text: "Jumped back to re-say a phrase" })]), h("dd", { text: String(take.restarts) })]));
+    fr.push(h("div", { class: "row" }, [h("dt", null, ["Ellipsis pauses honored ", h("small", { text: "A gap of 0.5 s or more at each ⋯" })]), h("dd", { text: take.pauses.honored + " of " + take.pauses.total })]));
+    fr.push(h("div", { class: "row row--total" }, [h("dt", { text: "Fillers" }), h("dd", { text: String(take.fillerTotal) })]));
+    body.append(h("h3", { text: "Fillers, restarts and pauses" }), h("div", { class: "breakdown" }, [h("dl", null, fr),
+      h("p", { class: "fineprint", text: "Counted: um, uh, er, ah, like, you know, basically, actually, I mean, only where they are not script words. Chrome often drops um and uh from its transcript, so those may undercount." })]));
+
+    // comfort rewrite candidates
+    var sents = {};
+    toks.forEach(function (t) { (sents[t.sent] = sents[t.sent] || []).push(t); });
+    var cands = [];
+    Object.keys(sents).forEach(function (k) {
+      var ts = sents[k], a = ts[0].i, z = ts[ts.length - 1].i, skipped = 0, said = 0;
+      ts.forEach(function (t) { if (marks[t.i] === "k") skipped++; if (marks[t.i] === "s") said++; });
+      var mine = take.spoken.filter(function (s) { return (s[2] >= a && s[2] <= z) || (s[2] < 0 && s[3] > a && s[3] <= z + 1); });
+      var added = mine.filter(function (s) { return s[2] < 0; }).length;
+      if (skipped >= 2 && added >= 2 && said >= 1) cands.push({ script: ts.map(function (t) { return t.w + (t.pause ? "…" : ""); }).join(" "), mine: mine.map(function (s) { return s[0]; }).join(" ") });
+    });
+    body.append(h("h3", { text: "Comfort rewrite candidates" }));
+    if (!cands.length) body.append(h("p", { class: "x-empty", text: "No paraphrased sentences in this take." }));
+    else {
+      body.append(h("p", { class: "fineprint", text: "Sentences you said in your own words. Suggestions only: the script never changes by itself." }));
+      body.append(h("div", { class: "table-wrap" }, [h("table", null, [
+        h("thead", null, [h("tr", null, [h("th", { scope: "col", text: "Script line" }), h("th", { scope: "col", text: "Your phrasing" }), h("th", { scope: "col", text: "" })])]),
+        h("tbody", null, cands.map(function (c) {
+          var btn = h("button", { class: "btn", type: "button", text: "Copy my phrasing" });
+          btn.addEventListener("click", function () { copyText(c.mine, btn); });
+          return h("tr", null, [h("th", { scope: "row", text: c.script }), h("td", { text: c.mine }), h("td", null, [btn])]);
+        }))])]));
+    }
+
+    // diff
+    var diff = h("div", { class: "x-diff" }), ins = {};
+    take.spoken.forEach(function (s) { if (s[2] < 0) (ins[s[3]] = ins[s[3]] || []).push(s[0]); });
+    var ti = 0;
+    take.snap.paragraphs.forEach(function (text, pi) {
+      take.snap.beats.forEach(function (b) { if (b.start === pi) diff.append(h("h3", { text: b.name })); });
+      var p = h("p");
+      while (ti < toks.length && toks[ti].para === pi) {
+        var t = toks[ti];
+        if (ins[t.i]) p.append(h("ins", { title: "Added", text: ins[t.i].join(" ") }), " ");
+        p.append(marks[t.i] === "s" ? t.w : h("del", { title: marks[t.i] === "k" ? "Skipped" : "Not reached", text: t.w }), " ");
+        if (t.pause) p.append(h("span", { class: "x-pz", text: "⋯" }), " ");
+        ti++;
+      }
+      if (ti === toks.length && ins[toks.length]) p.append(h("ins", { title: "Added", text: ins[toks.length].join(" ") }));
+      diff.append(p);
+    });
+    body.append(h("h3", { text: "Script against what you said" }),
+      h("p", { class: "fineprint", text: "Struck words were skipped or not reached; tinted words were added." }), diff);
+  }
+
+  /* ---------- History ---------- */
+  var chart = null;
+  function renderHistory() {
+    var tb = $("hist-rows"), takes = Store.takes;
+    tb.innerHTML = "";
+    $("hist-sub").textContent = takes.length ? takes.length + " take" + (takes.length > 1 ? "s" : "") : "";
+    if (!takes.length) tb.append(h("tr", null, [h("td", { colspan: "8", class: "muted", text: "No takes yet. Record one in Rehearse." })]));
+    takes.forEach(function (t) {
+      var open = h("button", { class: "btn", type: "button", text: "Open" }), del = h("button", { class: "btn", type: "button", text: "Delete" });
+      open.addEventListener("click", function () { renderReport(t); show("report"); });
+      del.addEventListener("click", function () {
+        if (del.dataset.armed !== "1") { del.dataset.armed = "1"; del.textContent = "Sure? Delete"; setTimeout(function () { del.dataset.armed = ""; del.textContent = "Delete"; }, 3000); return; }
+        Store.takes = Store.takes.filter(function (x) { return x.id !== t.id; });
+        renderHistory();
+        persist("delete_take", { id: t.id }).then(function () { if (tab === "history") renderHistory(); });
+      });
+      var r = t.total / Math.max(1, t.target);
+      tb.append(h("tr", null, [
+        h("th", { scope: "row" }, [new Date(t.date).toLocaleDateString(undefined, { month: "short", day: "numeric" }), h("small", { text: new Date(t.date).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) })]),
+        h("td", { text: t.scriptTitle }), h("td", { text: MODES[t.mode] || t.mode }),
+        h("td", { class: "num" }, [lamp(r), fmt(t.total)]), h("td", { class: "num", text: String(t.wpm) }),
+        h("td", { class: "num", text: t.accuracy + "%" }), h("td", { class: "num", text: String(t.fillerTotal) }),
+        h("td", null, [h("span", { class: "x-row" }, [open, del])])]));
+    });
+    var fig = $("hist-chart-fig"); fig.hidden = takes.length < 1;
+    if (!window.Chart || !takes.length) return;
+    var asc = takes.slice().reverse();
+    var labels = asc.map(function (t, i) { return "#" + (i + 1); });
+    if (chart) chart.destroy();
+    chart = new Chart($("hist-chart"), {
+      type: "line",
+      data: { labels: labels, datasets: [
+        { label: "Total time", data: asc.map(function (t) { return t.total; }), pointRadius: 3, yAxisID: "y" },
+        { label: "Accuracy", data: asc.map(function (t) { return t.accuracy; }), pointRadius: 3, yAxisID: "y1" },
+        { label: "Target 3:00", data: asc.map(function () { return 180; }), borderColor: "var(--chart-reference)", borderDash: [3, 4], borderWidth: 1, pointRadius: 0, yAxisID: "y" }
+      ] },
+      options: {
+        scales: {
+          y: { ticks: { callback: function (v) { return fmt(v); } } },
+          y1: { position: "right", min: 0, max: 100, grid: { display: false }, ticks: { callback: function (v) { return v + "%"; } } }
+        },
+        plugins: { tooltip: { callbacks: {
+          title: function (items) { var t = asc[items[0].dataIndex]; return new Date(t.date).toLocaleString(); },
+          label: function (ctx) { return ctx.dataset.yAxisID === "y1" ? "Accuracy " + ctx.raw + "%" : ctx.dataset.label + " " + fmt(ctx.raw); } } } }
+      }
+    });
+  }
+
+  /* ---------- Library ---------- */
+  var Lib = { id: null, draft: null, dirty: false, msg: "" };
+  function parseSecs(v) { v = String(v).trim(); var m = v.match(/^(\d+):(\d{1,2})$/); return m ? +m[1] * 60 + +m[2] : Math.round(parseFloat(v) || 0); }
+  function beatWords(s) {
+    return s.beats.map(function (b, i) { var end = s.beats[i + 1] ? s.beats[i + 1].start : s.paragraphs.length, n = 0; for (var p = b.start; p < end; p++) n += wordCount(s.paragraphs[p]); return n; });
+  }
+  function distribute(s) {
+    var w = beatWords(s), W = w.reduce(function (a, b) { return a + b; }, 0) || 1, sum = 0;
+    s.beats.forEach(function (b, i) { b.target = Math.round((s.target * w[i]) / W); sum += b.target; });
+    var big = w.indexOf(Math.max.apply(null, w)); if (s.beats[big]) s.beats[big].target += s.target - sum;
+  }
+  function autoBeats(paras, target) {
+    var n = Math.min(5, paras.length), wc = paras.map(wordCount), W = wc.reduce(function (a, b) { return a + b; }, 0) || 1, beats = [{ name: "Beat 1", start: 0, target: 0 }], acc = 0;
+    for (var p = 0; p < paras.length && beats.length < n; p++) {
+      if (p > 0 && acc >= (beats.length * W) / n) beats.push({ name: "Beat " + (beats.length + 1), start: p, target: 0 });
+      acc += wc[p];
+    }
+    var s = { paragraphs: paras, beats: beats, target: target }; distribute(s); return beats;
+  }
+  function input(attrs, onchange) { var e = h("input", Object.assign({ class: "x-in" }, attrs)); e.addEventListener("input", onchange); return e; }
+  function libSelect(id) { var s = getScript(id); Lib.id = s.id; Lib.draft = clone(s); Lib.dirty = false; Lib.msg = ""; }
+  function renderLibrary() {
+    var body = $("lib-body"); body.innerHTML = "";
+    if (!Lib.draft || !Store.scripts.some(function (s) { return s.id === Lib.id; })) libSelect(R.scriptId);
+    var D = Lib.draft;
+    // list
+    body.append(h("div", { class: "table-wrap" }, [h("table", null, [
+      h("thead", null, [h("tr", null, ["Script", "Target", "Beats", "Words", ""].map(function (c) { return h("th", { scope: "col", text: c }); }))]),
+      h("tbody", null, Store.scripts.map(function (s) {
+        var ed = h("button", { class: "btn" + (s.id === Lib.id ? " x-on" : ""), type: "button", text: s.id === Lib.id ? "Editing" : "Edit" }),
+          go = h("button", { class: "btn", type: "button", text: "Rehearse" });
+        ed.addEventListener("click", function () { libSelect(s.id); renderLibrary(); });
+        go.addEventListener("click", function () { R.scriptId = s.id; saveCfg(); fillScriptSelect(); renderPrompter(); show("rehearse"); });
+        return h("tr", { class: s.id === Lib.id ? "is-highlight" : null }, [h("th", { scope: "row", text: s.title }), h("td", { class: "num", text: fmt(s.target) }),
+          h("td", { text: String(s.beats.length) }), h("td", { text: String(s.paragraphs.reduce(function (a, p) { return a + wordCount(p); }, 0)) }),
+          h("td", null, [h("span", { class: "x-row" }, [ed, go])])]);
+      }))])]));
+
+    // editor
+    function dirty() { Lib.dirty = true; sumLine(); saveBtn.disabled = false; }
+    var saveBtn = h("button", { class: "btn x-go", type: "button", text: "Save changes" }); saveBtn.disabled = !Lib.dirty;
+    saveBtn.addEventListener("click", async function () {
+      var sum = D.beats.reduce(function (a, b) { return a + b.target; }, 0);
+      var i = Store.scripts.findIndex(function (s) { return s.id === D.id; });
+      Store.scripts[i] = clone(D); Lib.dirty = false; saveBtn.disabled = true;
+      Lib.msg = sum === D.target ? "Saved." : "Saved. Beat targets add to " + fmt(sum) + ", not " + fmt(D.target) + ".";
+      await persist("save_script", { id: D.id, data: scriptData(D) });
+      fillScriptSelect(); if (R.scriptId === D.id && !L) renderPrompter(); renderLibrary();
+    });
+    var delBtn = h("button", { class: "btn", type: "button", text: "Delete script" });
+    delBtn.addEventListener("click", async function () {
+      if (delBtn.dataset.armed !== "1") { delBtn.dataset.armed = "1"; delBtn.textContent = "Sure? Delete"; return; }
+      Store.scripts = Store.scripts.filter(function (s) { return s.id !== D.id; }); ensureSeed(); Lib.draft = null;
+      await persist("delete_script", { id: D.id }); fillScriptSelect(); if (!L) renderPrompter(); renderLibrary();
+    });
+    var sumEl = h("p", { class: "fineprint" });
+    function sumLine() {
+      var sum = D.beats.reduce(function (a, b) { return a + (b.target || 0); }, 0);
+      sumEl.textContent = "";
+      sumEl.append(h("span", { class: "chip" + (sum === D.target ? "" : " chip--solid"), text: sum === D.target ? "Sum matches" : "Off by " + sgn(sum - D.target) }), " Beat targets add to " + fmt(sum) + " of " + fmt(D.target) + ".");
+    }
+    var bw = beatWords(D);
+    var beatRows = D.beats.map(function (b, i) {
+      var end = D.beats[i + 1] ? D.beats[i + 1].start : D.paragraphs.length;
+      return h("tr", null, [
+        h("th", { scope: "row" }, [input({ value: b.name, "aria-label": "Beat " + (i + 1) + " name" }, function () { b.name = this.value; dirty(); })]),
+        h("td", null, [input({ type: "number", min: "0", value: String(b.target), style: "width:6em", "aria-label": "Target seconds" }, function () { b.target = Math.max(0, parseInt(this.value, 10) || 0); dirty(); })]),
+        h("td", { class: "num", text: String(bw[i]) }), h("td", { class: "muted", text: "¶ " + (b.start + 1) + (end - 1 > b.start ? "–" + end : "") })]);
+    });
+    var distBtn = h("button", { class: "btn", type: "button", text: "Distribute by word count" });
+    distBtn.addEventListener("click", function () { distribute(D); Lib.dirty = true; renderLibrary(); });
+    var paras = h("div", { class: "x-paras" });
+    D.paragraphs.forEach(function (text, pi) {
+      var bi = D.beats.findIndex(function (b) { return b.start === pi; });
+      var p = h("p", { class: bi >= 0 ? "x-start" : null, tabindex: "0", role: "button", title: pi === 0 ? "The first beat always starts here" : bi >= 0 ? "Click to merge this beat into the one before" : "Click to start a beat here" },
+        [bi >= 0 ? h("b", { text: "Beat " + (bi + 1) + " · " + D.beats[bi].name }) : null, text]);
+      function toggle() {
+        if (pi === 0) return;
+        if (bi >= 0) D.beats.splice(bi, 1);
+        else { D.beats.push({ name: "New beat", start: pi, target: 0 }); D.beats.sort(function (a, b) { return a.start - b.start; }); }
+        Lib.dirty = true; renderLibrary();
+      }
+      p.addEventListener("click", toggle);
+      p.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+      paras.append(p);
+    });
+    body.append(h("h3", { text: "Edit: " + D.title }),
+      h("div", { class: "x-row" }, [h("label", { text: "Title" }), input({ value: D.title, style: "width:22em", "aria-label": "Title" }, function () { D.title = this.value; dirty(); }),
+        h("label", { text: "Target" }), input({ value: fmt(D.target), style: "width:5em", "aria-label": "Target, m:ss" }, function () { D.target = parseSecs(this.value); dirty(); })]),
+      h("div", { class: "table-wrap" }, [h("table", null, [
+        h("thead", null, [h("tr", null, ["Beat", "Target (s)", "Words", "Paragraphs"].map(function (c) { return h("th", { scope: "col", text: c }); }))]),
+        h("tbody", null, beatRows)])]),
+      sumEl, h("div", { class: "x-row" }, [distBtn, saveBtn, delBtn]),
+      Lib.msg ? h("p", { class: "fineprint", text: Lib.msg }) : null,
+      h("p", { class: "fineprint", text: "Click a paragraph to start a beat there; click a beat's first paragraph to merge it into the one before. Words are never changed." }),
+      paras);
+    sumLine();
+
+    // import
+    var tIn = h("input", { class: "x-in", placeholder: "Title", style: "width:22em", "aria-label": "New script title" }),
+      tgIn = h("input", { class: "x-in", value: "3:00", style: "width:5em", "aria-label": "New script target, m:ss" }),
+      ta = h("textarea", { class: "x-in", placeholder: "Paste the script here. Leave a blank line between paragraphs.", "aria-label": "Script text" }),
+      file = h("input", { type: "file", accept: ".txt,text/plain", "aria-label": "Import a .txt file" }),
+      add = h("button", { class: "btn x-go", type: "button", text: "Add script" }), msg = h("p", { class: "fineprint" });
+    file.addEventListener("change", function () {
+      var f = file.files && file.files[0]; if (!f) return;
+      f.text().then(function (txt) { ta.value = txt; if (!tIn.value) tIn.value = f.name.replace(/\.txt$/i, ""); });
+    });
+    add.addEventListener("click", async function () {
+      var paras = ta.value.replace(/\r/g, "").split(/\n\s*\n/).map(function (p) { return p.replace(/\s*\n\s*/g, " ").trim(); }).filter(Boolean);
+      var title = tIn.value.trim(), target = parseSecs(tgIn.value);
+      if (!title) { msg.textContent = "Give the script a title."; return; }
+      if (!paras.length) { msg.textContent = "Paste or import some text first."; return; }
+      if (target <= 0) { msg.textContent = "Set a target such as 3:00."; return; }
+      var s = { id: uid("s"), title: title, target: target, paragraphs: paras, beats: autoBeats(paras, target) };
+      Store.scripts.push(s); libSelect(s.id); Lib.msg = "Added and split into " + s.beats.length + " beats.";
+      await persist("save_script", { id: s.id, data: scriptData(s) });
+      fillScriptSelect(); renderLibrary();
+    });
+    body.append(h("h3", { text: "Add a script" }),
+      h("div", { class: "x-row" }, [h("label", { text: "Title" }), tIn, h("label", { text: "Target" }), tgIn, file]), ta, h("div", { class: "x-row" }, [add]), msg);
+  }
+
+  /* ---------- Controls ---------- */
+  $("start").addEventListener("click", function () { this.blur(); if (L && (L.running || L.counting)) stop(); else start(); });
+  $("script-sel").addEventListener("change", function () { if (L) return; R.scriptId = this.value; saveCfg(); renderPrompter(); });
+  document.querySelectorAll("#modes .btn").forEach(function (b) {
+    b.addEventListener("click", function () {
+      R.mode = b.dataset.mode; saveCfg(); b.blur();
+      document.querySelectorAll("#modes .btn").forEach(function (x) { x.classList.toggle("x-on", x === b); });
+      $("prompter").className = "x-prompter x-mode-" + R.mode; $("blankname").hidden = R.mode !== "blank";
+      if (L) { L.mode = R.mode; L.lastCur = -2; paint(); }
+    });
+  });
+  function setFs(d) { R.fs = Math.max(24, Math.min(88, R.fs + d)); $("stage").style.setProperty("--x-fs", R.fs + "px"); saveCfg(); if (L) { L.lastCur = -2; paint(); } }
+  $("fs-down").addEventListener("click", function () { setFs(-4); });
+  $("fs-up").addEventListener("click", function () { setFs(4); });
+  document.addEventListener("keydown", function (e) {
+    if (/INPUT|TEXTAREA|SELECT/.test(e.target.tagName || "")) return;
+    if (e.code === "Space") {
+      if (tab !== "rehearse" && !(L && L.running)) return;
+      e.preventDefault();
+      if (!L) start();
+    } else if (e.key === "Escape" && L) { e.preventDefault(); stop(); }
+    else if (/^Arrow/.test(e.key) && L && L.running) { e.preventDefault(); nudge(e.key); }
+  });
+
+  document.querySelectorAll("#ref-speed .btn").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var a = $("ref-audio"); a.playbackRate = parseFloat(b.dataset.rate); a.preservesPitch = true;
+      document.querySelectorAll("#ref-speed .btn").forEach(function (x) { x.classList.toggle("x-on", x === b); });
+    });
+  });
+  $("ref-audio").addEventListener("play", function () { var on = document.querySelector("#ref-speed .x-on"); if (on) this.playbackRate = parseFloat(on.dataset.rate); });
+
+  /* ---------- Init ---------- */
+  (async function init() {
+    checkMic();
+    document.querySelectorAll("#modes .btn").forEach(function (x) { x.classList.toggle("x-on", x.dataset.mode === R.mode); });
+    Store.scripts = [clone(SEED)];
+    fillScriptSelect(); renderPrompter();
+    await storeInit();
+    fillScriptSelect(); renderPrompter();
+    if (Store.takes[0]) renderReport(Store.takes[0]);
+  })();
+})();

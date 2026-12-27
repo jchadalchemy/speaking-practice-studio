@@ -1,0 +1,12 @@
+{
+  "title": "Speaking Practice Studio",
+  "summary": "Jay Cappis's rehearsal scripts and recorded takes: transcripts, word timings and metrics.",
+  "refresh": null,
+  "sources": [],
+  "actions": {
+    "save_script": { "example": { "id": "s-example", "data": { "title": "Example", "target": 60, "paragraphs": ["Hello there."], "beats": [{ "name": "Beat 1", "start": 0, "target": 60 }] } }, "visitors": false },
+    "delete_script": { "example": { "id": "s-example" }, "visitors": false },
+    "save_take": { "example": { "id": "t-example", "script_id": "s-example", "data": { "total": 60, "wpm": 140 } }, "visitors": false },
+    "delete_take": { "example": { "id": "t-example" }, "visitors": false }
+  }
+}

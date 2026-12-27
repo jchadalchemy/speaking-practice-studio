@@ -1,0 +1,222 @@
+<!doctype html>
+<!--
+DESIGN NOTES (Speaking Practice Studio, for a later hand-off to Codex)
+
+Target: Jay Cappis, Chrome on Windows desktop. One page; logic lives in studio.js.
+
+Data model
+  Script { id, title, target (s), paragraphs: string[], beats: [{ name, start (paragraph index), target (s) }] }
+    Beats cover paragraphs [start, nextStart). Script words are never altered automatically.
+  Token (derived) { w display word, subs: normalized sub-words, para, beat, pause (an ellipsis follows) }
+    "..." becomes a pause mark, not a word. Hyphens split sub-words; digits become number words.
+  Take { id, scriptId, scriptTitle, date, mode, total (s), wpm, accuracy (%), fillers {word: n}, fillerTotal,
+         restarts, beats: [{ name, target, actual, words }], marks: string ('s' spoken, 'k' skipped, '-' not reached),
+         times: ms per token or null, spoken: [[word, ms, tokenIndex or -1, expectedIndex]], pauses {honored, total},
+         snap: { paragraphs, beats } }
+Modules (studio.js)
+  Store   - Hark.app backend (app/: scripts, takes tables) when served by Hark; localStorage otherwise.
+  Text    - tokenize, normalize, number words, stopwords, fuzzy match.
+  Align   - forward window of 25 sub-words (3 for stopwords); a back-match within 8 counts a restart;
+            unmatched words are "added". Interim results move the cursor tentatively; finals commit.
+  Rehearse- countdown, MediaRecorder, webkitSpeechRecognition (continuous, interim, en-US, auto-restart),
+            prompter render, clocks, strip, keys (Space start, Esc stop, arrows nudge).
+  Report  - beat table, diff, comfort rewrite candidates, fillers, restarts, pauses, audio.
+  History - table + Chart.js line chart. Library - import, beat editor, reference player. Roadmap - static.
+Limits
+  Audio is session-only (blob URLs in memory); it is not stored in the backend (size).
+  Word times are arrival times of recognition results, so pauses and beat clocks are approximate (~0.3 s).
+  Speech recognition needs the mic, and Chrome's own tab; embedded previews usually block it.
+  Backend writes are owner-only; anyone else keeps takes in this browser's localStorage.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Speaking Practice Studio</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400&display=swap"
+    />
+    <link rel="stylesheet" href="hark.css" />
+    <link rel="stylesheet" href="hark-hero.css" />
+    <link rel="stylesheet" href="hark-charts.css" />
+    <style>
+      .x-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; position: sticky; top: 8px; z-index: 20; }
+      .x-bar h1 { font: var(--type-heading); }
+      .x-bar p { font: var(--type-caption); color: var(--text-secondary); }
+      .x-tabs { display: flex; align-items: center; gap: 4px; padding: 5px; border-radius: var(--r-pill); box-shadow: var(--hark-shadow); background: var(--fill-primary); max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+      .x-tabs .theme-btn { flex: none; }
+      .x-bar > div:first-child { min-width: 0; }
+      @media (max-width: 599px) { .x-tab { min-height: var(--tap); } .x-prompter { padding-inline: 16px; } .x-hud { padding-inline: 16px; } .x-strip { margin-inline: 16px; } }
+      .x-tab { flex: none; padding: 8px 14px; border: 0; border-radius: var(--r-pill); background: transparent; font: var(--type-label); color: var(--text-secondary-on); cursor: pointer; }
+      .x-tab:hover { color: var(--text-primary-on); }
+      .x-tab[aria-selected="true"] { background: var(--fill-primary-on); color: var(--text-primary); }
+      .x-panel { border-top: 0; padding-block: 8px 16px; }
+      .x-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      .x-row label { font: var(--type-label); color: var(--text-secondary); }
+      .x-in, .x-row select { font: var(--type-body); color: var(--text-primary); background: var(--fill-primary-on); border: 1px solid var(--stroke-primary); border-radius: var(--r-s); padding: 6px 10px; min-height: 30px; }
+      .x-in, .x-row select { max-width: 100%; min-width: 0; }
+      .x-row { min-width: 0; max-width: 100%; }
+      textarea.x-in { width: 100%; min-height: 160px; resize: vertical; }
+      button.btn { cursor: pointer; }
+      button.btn:disabled { opacity: 0.45; cursor: default; }
+      .x-on { background: var(--fill-primary); color: var(--text-primary-on); border-color: var(--fill-primary); }
+      .x-go { background: var(--fill-primary); color: var(--text-primary-on); font: var(--type-body-strong); padding-inline: 18px; min-height: 40px; }
+      /* stage */
+      .x-stage { position: relative; background: var(--hero-surface); color: var(--hero-text); border-radius: var(--r-l); overflow: hidden; --x-fs: 40px; }
+      .x-hud { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; padding: 16px 24px 10px; font: var(--type-label); color: var(--hero-text-muted); }
+      .x-clock { font: var(--type-figure); color: var(--hero-text); font-variant-numeric: tabular-nums; }
+      .x-clock small { font: var(--type-label); color: var(--hero-text-muted); }
+      .x-g { color: var(--fill-system-green); } .x-a { color: var(--fill-system-orange); } .x-r { color: var(--fill-system-red); }
+      .x-strip { display: flex; gap: 3px; height: 4px; margin: 0 24px; }
+      .x-strip span { position: relative; background: var(--hero-glass-stroke); border-radius: 2px; overflow: hidden; }
+      .x-strip i { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--fill-system-green); }
+      .x-strip i.x-a { background: var(--fill-system-orange); } .x-strip i.x-r { background: var(--fill-system-red); }
+      .x-prompter { height: 62vh; overflow-y: auto; padding: 28vh clamp(20px, 6vw, 80px); font-size: var(--x-fs); line-height: 1.45; font-weight: var(--weight-medium); scrollbar-width: none; }
+      .x-prompter p { margin-bottom: 0.7em; color: var(--hero-text-muted); }
+      .x-prompter .x-bn { font: var(--type-tag); text-transform: uppercase; letter-spacing: 0.06em; color: var(--fill-system-orange); margin: 1.2em 0 0.3em; }
+      .x-w { border-radius: 6px; padding: 0 2px; transition: background var(--dur-quick) ease; }
+      .x-w.s { color: var(--hero-text); background: color-mix(in srgb, var(--fill-system-green) 30%, transparent); }
+      .x-w.t { color: var(--hero-text); }
+      .x-w.k { opacity: 0.35; text-decoration: line-through; }
+      .x-w.c { box-shadow: 0 0 0 2px var(--fill-system-orange); color: var(--hero-text); }
+      .x-pz { color: var(--fill-system-orange); opacity: 0.8; padding: 0 0.15em; }
+      .x-mode-kw .x-w.sw, .x-mode-kw .x-pz { display: none; }
+      .x-prompter { position: relative; }
+      .x-mode-first .x-w:not(.f), .x-mode-first .x-pz { display: none; }
+      .x-mode-first p { margin: 0; }
+      .x-mode-blank > * { visibility: hidden; }
+      .x-lamp { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: currentColor; margin-right: 6px; vertical-align: 0; }
+      .x-ref audio { width: 100%; max-width: 520px; margin-block: 8px; }
+      .x-big { position: absolute; inset: 0; display: grid; place-items: center; font: var(--type-display); font-size: 120px; color: var(--hero-text); background: var(--hero-scrim-strong); }
+      .x-blankname { position: absolute; left: 0; right: 0; top: 45%; text-align: center; font: var(--type-display); color: var(--hero-text); pointer-events: none; }
+      .x-heard { padding: 10px 24px 16px; font: var(--type-small); color: var(--hero-text-muted); min-height: 1.3em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      /* report */
+      .x-diff { font-size: var(--size-prose); line-height: 1.8; max-width: 80ch; }
+      .x-diff p { margin-bottom: 0.8em; }
+      .x-diff del { color: var(--text-secondary); text-decoration-color: var(--fill-system-red); }
+      .x-diff ins { text-decoration: none; padding: 0 4px; border-radius: 4px; background: color-mix(in srgb, var(--fill-system-orange) 18%, transparent); }
+      .x-diff .x-pz { color: var(--text-secondary); }
+      .x-paras p { padding: 10px 12px; border-radius: var(--r-s); border: 1px solid var(--stroke-secondary); margin-bottom: 6px; cursor: pointer; font: var(--type-small); }
+      .x-paras p:hover { background: var(--hover-wash); }
+      .x-paras p.x-start { border-color: var(--fill-primary); }
+      .x-paras p b { display: block; font: var(--type-tag); color: var(--text-secondary); margin-bottom: 4px; }
+      .x-empty { color: var(--text-secondary); }
+      #lib-body > * + *, #rp-body > * + * { margin-top: 16px; }
+      #lib-body > h3, #rp-body > h3 { font: var(--type-heading); margin-top: 36px; }
+      .x-diff h3 { font: var(--type-tag); text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-secondary); margin: 20px 0 6px; }
+      .x-ref { margin-top: 36px; }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <div class="page" id="top">
+      <header class="x-bar">
+        <div><p>Jay Cappis</p><h1>Speaking Practice Studio</h1></div>
+        <div class="x-tabs" role="tablist" aria-label="Studio">
+          <button class="x-tab" role="tab" data-tab="rehearse" aria-selected="true">Rehearse</button>
+          <button class="x-tab" role="tab" data-tab="report" aria-selected="false">Report</button>
+          <button class="x-tab" role="tab" data-tab="history" aria-selected="false">History</button>
+          <button class="x-tab" role="tab" data-tab="library" aria-selected="false">Library</button>
+          <button class="x-tab" role="tab" data-tab="roadmap" aria-selected="false">Roadmap</button>
+          <button class="theme-btn" id="theme-btn" type="button" aria-label="Switch to dark theme"></button>
+        </div>
+      </header>
+
+      <aside class="callout" id="banner" hidden aria-label="Microphone">
+        <p class="callout__head">Microphone unavailable</p>
+        <p class="callout__lead"><strong>Open this Page in its own Chrome tab to use the microphone.</strong> <span id="banner-why"></span></p>
+      </aside>
+      <p class="fineprint" id="store-note"></p>
+
+      <main class="main">
+        <!-- REHEARSE -->
+        <section class="section x-panel" id="rehearse" role="tabpanel">
+          <div class="x-row">
+            <button class="btn x-go" id="start" type="button">Start</button>
+            <label for="script-sel">Script</label><select id="script-sel"></select>
+            <label>Mode</label>
+            <span class="x-row" id="modes">
+              <button class="btn x-on" type="button" data-mode="full">Full script</button>
+              <button class="btn" type="button" data-mode="kw">Keywords only</button>
+              <button class="btn" type="button" data-mode="first">First word per beat</button>
+              <button class="btn" type="button" data-mode="blank">Blank</button>
+            </span>
+            <button class="btn" type="button" id="fs-down" aria-label="Smaller text">A-</button>
+            <button class="btn" type="button" id="fs-up" aria-label="Larger text">A+</button>
+          </div>
+          <p class="fineprint">Pick a mode, press Start (or Space), and talk. Esc ends the take.</p>
+          <div class="x-stage" id="stage">
+            <div class="x-hud">
+              <div>Total<br /><span class="x-clock" id="clk-total">0:00 <small>/ 3:00</small></span></div>
+              <div style="text-align:right"><span id="beat-name">Hook</span><br /><span class="x-clock" id="clk-beat">0:00 <small>/ 0:21</small></span></div>
+            </div>
+            <div class="x-strip" id="strip"></div>
+            <div class="x-prompter" id="prompter" tabindex="-1"></div>
+            <div class="x-blankname" id="blankname" hidden></div>
+            <p class="x-heard" id="heard">Arrow keys nudge the position: left and right by a word, up and down by a paragraph.</p>
+            <div class="x-big" id="countdown" hidden>3</div>
+          </div>
+        </section>
+
+        <!-- REPORT -->
+        <section class="section x-panel" id="report" role="tabpanel" hidden>
+          <div class="head"><p class="head__eyebrow" id="rp-eyebrow">No take yet</p><h2 id="rp-title">Record a take to see its report.</h2></div>
+          <div id="rp-body" hidden></div>
+        </section>
+
+        <!-- HISTORY -->
+        <section class="section x-panel" id="history" role="tabpanel" hidden>
+          <div class="head"><h2>Every take, against the 3:00 target.</h2><p class="head__sub" id="hist-sub"></p></div>
+          <figure class="chart" id="hist-chart-fig">
+            <figcaption class="chart__cap">Total time and accuracy across takes<small>Seconds (left) against the 3:00 target; accuracy % of script words spoken (right)</small></figcaption>
+            <div class="chart__canvas"><canvas id="hist-chart" role="img" aria-label="Total time and accuracy for each take"></canvas></div>
+          </figure>
+          <div class="table-wrap"><table><thead><tr><th scope="col">Date</th><th scope="col">Script</th><th scope="col">Mode</th><th scope="col">Time</th><th scope="col">WPM</th><th scope="col">Accuracy</th><th scope="col">Fillers</th><th scope="col"></th></tr></thead><tbody id="hist-rows"></tbody></table></div>
+        </section>
+
+        <!-- LIBRARY -->
+        <section class="section x-panel" id="library" role="tabpanel" hidden>
+          <div class="head"><h2>Scripts, beats and targets.</h2><p class="head__sub">Paste or import a .txt; paragraphs are split into about five beats.</p></div>
+          <div id="lib-body"></div>
+          <div class="aside x-ref" id="ref">
+            <h3>Hear it read (Brian, 3:00 reference)</h3>
+            <audio id="ref-audio" controls preload="none" src="pitch-day-read-brian-v1.mp3"></audio>
+            <div class="x-row" id="ref-speed"><label>Speed</label>
+              <button class="btn" type="button" data-rate="0.75">0.75×</button>
+              <button class="btn" type="button" data-rate="0.9">0.9×</button>
+              <button class="btn x-on" type="button" data-rate="1">1×</button>
+              <button class="btn" type="button" data-rate="1.1">1.1×</button>
+              <button class="btn" type="button" data-rate="1.25">1.25×</button>
+            </div>
+            <p class="fineprint">Reference read of the seed script, Leadr Pitch Day.</p>
+          </div>
+        </section>
+
+        <!-- ROADMAP -->
+        <section class="section x-panel" id="roadmap" role="tabpanel" hidden>
+          <div class="head"><p class="head__eyebrow">Coming later</p><h2>What the studio grows into.</h2></div>
+          <div class="cards">
+            <div><h3>AI critic and Q&amp;A drill</h3><p>A critic panel that reviews each take, and a drill that throws audience questions at Jay.</p></div>
+            <div><h3>Goal check per beat</h3><p>Does each beat sell Jay's speaking, teaching, workshops and tools?</p><p class="quote">One metaphor: the chair.</p></div>
+            <div><h3>Read in Jay's own voice</h3><p>An ElevenLabs reference read in Jay's cloned voice. Needs the Starter plan.</p></div>
+            <div><h3>Pocket card export</h3><p>A printable card of beats and first words.</p></div>
+            <div><h3>Cold-open drill</h3><p>Start from any beat at random and land the first line.</p></div>
+            <div><h3>Durable version</h3><p>Move the studio into Jay's GitHub repo, possibly as a Hadaforge tool.</p></div>
+          </div>
+        </section>
+      </main>
+      <footer class="foot">
+        <p>Speaking Practice Studio for Jay Cappis. Best in Chrome on desktop.</p>
+        <a class="badge" href="https://hark.com/" target="_blank" rel="noopener"><span class="hark-mark"></span><span>built by hark</span></a>
+      </footer>
+    </div>
+    <script src="hark.js"></script>
+    <script src="chart.js"></script>
+    <script src="datalabels.js"></script>
+    <script src="hark-charts.js"></script>
+    <script src="studio.js"></script>
+  </body>
+</html>
