@@ -327,8 +327,19 @@
     return n > 0 && n * 2 >= t.subs.length ? 1 : (k > 0 || n > 0) ? 2 : 0;
   }
   function curBeat() { if (!L.p) return 0; var b = L.toks[L.E[L.p - 1].t].beat; if (L.enter[b] == null) L.enter[b] = performance.now() - L.t0; return b; }
+  // Real-time lead (ElevenLabs engine): transcripts arrive about once a second, so between
+  // updates the cursor walks ahead at your recent pace while the mic hears voice (max 3 words),
+  // then snaps to the transcript when it lands.
+  function leadWords() {
+    if (!L || L.engine !== "scribe" || !L.lastUpd) return 0;
+    var now = performance.now() - L.t0;
+    if (now - (L.lastVoice || 0) > 350) return 0;
+    var sp = L.spoken, n = Math.min(12, sp.length); if (n < 4) return 0;
+    var span = (sp[sp.length - 1][1] - sp[sp.length - n][1]) / 1000; if (span <= 0) return 0;
+    return Math.max(0, Math.min(3, Math.floor((now - L.lastUpd) / 1000 * (n - 1) / span)));
+  }
   function paint() {
-    var tv = tentative(L.interim), cur = tv.p < L.E.length ? L.E[tv.p].t : -1;
+    var tv = tentative(L.interim), lp = tv.p + leadWords(), cur = lp < L.E.length ? L.E[lp].t : (tv.p < L.E.length ? L.E[L.E.length - 1].t : -1);
     L.toks.forEach(function (t) {
       var st = tokState(t, L.m), c = "x-w" + (t.sw ? " sw" : "") + (t.f ? " f" : "");
       if (st === 1) c += " s"; else if (tv.set[t.i]) c += " t"; else if (st === 2) c += " k";
@@ -353,6 +364,7 @@
   function tick() {
     if (!L) return;
     var now = performance.now() - L.t0, cb = curBeat(), S = L.S;
+    if (L.engine === "scribe" && L.running) paint();
     // Auto-end: last script word heard and 4 s of quiet since the last word.
     var lastW = L.spoken.length ? L.spoken[L.spoken.length - 1][1] : 0;
     if (L.p >= L.E.length - 2 && L.spoken.length && now - lastW > 4000 && !L.interim.length) { stop(); return; }
@@ -446,13 +458,18 @@
       banner("ElevenLabs couldn't start: " + e.message + " Using Chrome for this take.");
       live.engine = "chrome"; if (SR) listen(); return;
     }
-    var qs = "model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad&vad_silence_threshold_secs=0.5&language_code=en&token=" + encodeURIComponent(tok);
+    var qs = "model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad&vad_silence_threshold_secs=0.5&language_code=en&include_timestamps=true&token=" + encodeURIComponent(tok);
     var ws = new WebSocket("wss://api.elevenlabs.io/v1/speech-to-text/realtime?" + qs);
-    live.ws = ws; live.seg = 0; live.segSeen = [];
+    live.ws = ws; live.seg = 0; live.segSeen = []; live.tsWords = [];
     ws.onmessage = function (ev) {
       if (live.closed) return;
       var msg; try { msg = JSON.parse(ev.data); } catch (e) { return; }
       var now = performance.now() - live.t0, type = msg.message_type;
+      if (type === "committed_transcript_with_timestamps") {
+        (msg.words || []).forEach(function (w) { if (w.type === "word" && w.text) live.tsWords.push([w.text, (live.audioT0 || 0) + w.start * 1000]); });
+        return;
+      }
+      if (type === "partial_transcript" || type === "committed_transcript") live.lastUpd = now;
       if (type === "partial_transcript" || type === "committed_transcript") {
         var words = String(msg.text || "").trim().split(/\s+/).filter(Boolean), seen = live.segSeen;
         for (var k = 0; k < words.length; k++) if (seen[k] == null) seen[k] = now;
@@ -473,6 +490,10 @@
         var src = ctx.createMediaStreamSource(live.stream), proc = ctx.createScriptProcessor(2048, 1, 1);
         proc.onaudioprocess = function (e) {
           if (ws.readyState !== 1 || live.stopping) return;
+          var d = e.inputBuffer.getChannelData(0), sum = 0, nowA = performance.now() - live.t0;
+          for (var q = 0; q < d.length; q += 4) sum += d[q] * d[q];
+          if (Math.sqrt(sum / (d.length / 4)) > 0.015) live.lastVoice = nowA;
+          if (live.audioT0 == null) live.audioT0 = nowA - d.length / 16;
           ws.send(JSON.stringify({ message_type: "input_audio_chunk", audio_base_64: b64pcm(e.inputBuffer.getChannelData(0)), sample_rate: 16000 }));
         };
         src.connect(proc); proc.connect(ctx.destination);
@@ -581,10 +602,17 @@
     };
   }
   function finalize(live, endT) {
-    var S = live.S;
-    var take = Object.assign({ id: uid("t"), scriptId: S.id, scriptTitle: S.title, date: new Date().toISOString(), mode: live.mode, target: S.target, tracker: "1.1" },
+    var S = live.S, orig = live;
+    // ElevenLabs gives exact word times from the audio; re-align on those for the report.
+    if (live.engine === "scribe" && live.tsWords && live.tsWords.length >= 0.7 * live.spoken.length && live.tsWords.length > 5) {
+      var exact = newLive(S, live.toks, live.E); exact.engine = "scribe";
+      live.tsWords.forEach(function (w) { heard(w[0], w[1], exact); });
+      exact.restarts = Math.max(exact.restarts, live.restarts);
+      live = exact;
+    }
+    var take = Object.assign({ id: uid("t"), scriptId: S.id, scriptTitle: S.title, date: new Date().toISOString(), mode: orig.mode, target: S.target, tracker: "1.1", engine: orig.engine || "chrome" },
       score(live, endT), { snap: { id: S.id, title: S.title, paragraphs: S.paragraphs, beats: S.beats } });
-    live.takeId = take.id; if (live.audioUrl) Store.audio[take.id] = live.audioUrl;
+    orig.takeId = take.id; if (orig.audioUrl) Store.audio[take.id] = orig.audioUrl;
     L = null;
     Store.takes.unshift(take);
     renderReport(take); show("report"); renderPrompter();

@@ -11,6 +11,7 @@ Voice-follow prompter, take recorder and take reports for rehearsing talks. Firs
 Roadmap: AI critic + Q&A drill, per-beat goal check, ElevenLabs read in Jay's voice, pocket card export, cold-open drill.
 
 ## Changelog
+- v2.2 (Dec 28, 2026): real-time lead (cursor walks ahead at your pace between ElevenLabs updates, max 3 words, only while voice is heard); reports use ElevenLabs exact word timestamps.
 - v2.1 (Dec 28, 2026): ElevenLabs Scribe v2 Realtime engine (default) via Cloudflare Worker token service https://sps-token.jay-cappis.workers.dev/; Chrome engine kept as fallback; Library > Speech engine settings; see ARCHITECTURE.md.
 - v1.4 (Dec 28, 2026): wait up to 8 s for Chrome to finalize the last phrase after stop (closing lines were being dropped).
 - v1.3 (Dec 28, 2026): takes end at the last heard word (+0.8 s) instead of the Esc press; auto-stop 4 s after the final words; report shows trimmed silence. Re-score applies it to old takes.
