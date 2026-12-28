@@ -200,6 +200,10 @@
   /* ---------- Rehearse ---------- */
   var cfg = lsGet("sps-cfg") || {};
   var R = { scriptId: cfg.scriptId || SEED.id, mode: cfg.mode || "full", fs: cfg.fs || 40 };
+  // Speech engine settings (kept in this browser only; the passphrase never goes in the repo).
+  var ENG = Object.assign({ engine: "chrome", tokenUrl: "", pass: "" }, lsGet("sps-engine") || {});
+  function saveEng() { try { localStorage.setItem("sps-engine", JSON.stringify(ENG)); } catch (e) { /* ignore */ } engChip(); }
+  function engChip() { var c = $("eng-chip"); if (c) c.textContent = ENG.engine === "scribe" ? "Engine: ElevenLabs live" : "Engine: Chrome"; }
   function saveCfg() { try { localStorage.setItem("sps-cfg", JSON.stringify({ scriptId: R.scriptId, mode: R.mode, fs: R.fs })); } catch (e) { /* ignore */ } }
   var L = null; // live take state
   var P = null; // prompter build for the selected script
@@ -368,13 +372,13 @@
 
   async function start() {
     if (L && (L.running || L.counting)) return;
-    if (!SR || !navigator.mediaDevices || !window.MediaRecorder) { banner("Speech recognition or the microphone is unavailable here."); return; }
+    if ((!SR && ENG.engine !== "scribe") || !navigator.mediaDevices || !window.MediaRecorder) { banner("Speech recognition or the microphone is unavailable here."); return; }
     var stream;
     try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
     catch (e) { banner(e && e.name === "NotAllowedError" ? "Microphone permission was blocked." : "No microphone could be opened."); return; }
     renderPrompter();
     var S = P.S;
-    L = Object.assign(newLive(S, P.toks, P.E), { interim: [], seen: {}, done: {}, sess: 0, counting: true, running: false, stream: stream, chunks: [], mode: R.mode, lastCur: 0 });
+    L = Object.assign(newLive(S, P.toks, P.E), { interim: [], seen: {}, done: {}, sess: 0, counting: true, running: false, stream: stream, chunks: [], mode: R.mode, lastCur: 0, engine: ENG.engine });
     setStartBtn(true);
     var cd = $("countdown"), n = 3; cd.hidden = false; cd.textContent = "3";
     L.cdTimer = setInterval(function () {
@@ -386,7 +390,7 @@
   function begin() {
     L.counting = false; L.running = true; L.t0 = performance.now();
     try { L.rec = new MediaRecorder(L.stream); L.rec.ondataavailable = function (e) { if (e.data && e.data.size) L.chunks.push(e.data); }; L.rec.start(1000); } catch (e) { L.rec = null; }
-    listen();
+    if (L.engine === "scribe") startScribe(L); else listen();
     L.timer = setInterval(tick, 200);
     paint();
   }
@@ -416,6 +420,73 @@
     live.sr = sr;
     try { sr.start(); } catch (e) { live.fatal = true; banner("Speech recognition could not start here."); }
   }
+
+  /* ---------- Engine: ElevenLabs Scribe realtime ----------
+     Flow: POST tokenUrl (Cloudflare Worker, header x-studio-pass) -> single-use token ->
+     WebSocket to Scribe with 16 kHz PCM chunks every ~128 ms. partial_transcript drives the
+     live preview; committed_transcript feeds heard() like Chrome's final results. VAD commits
+     on short pauses, so words land within a fraction of a second. */
+  function b64pcm(f32) {
+    var buf = new Int16Array(f32.length);
+    for (var i = 0; i < f32.length; i++) { var v = Math.max(-1, Math.min(1, f32[i])); buf[i] = v < 0 ? v * 0x8000 : v * 0x7fff; }
+    var bytes = new Uint8Array(buf.buffer), bin = "";
+    for (var j = 0; j < bytes.length; j += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(j, j + 0x8000));
+    return btoa(bin);
+  }
+  async function startScribe(live) {
+    $("heard").textContent = "Connecting to ElevenLabs…";
+    var tok;
+    try {
+      if (!ENG.tokenUrl) throw new Error("Set the token service URL in Library > Speech engine.");
+      var r = await fetch(ENG.tokenUrl, { method: "POST", headers: { "x-studio-pass": ENG.pass || "" } });
+      if (r.status === 401) throw new Error("Wrong passphrase (Library > Speech engine).");
+      if (!r.ok) throw new Error("Token service answered " + r.status + ".");
+      tok = (await r.json()).token; if (!tok) throw new Error("No token came back.");
+    } catch (e) {
+      banner("ElevenLabs couldn't start: " + e.message + " Using Chrome for this take.");
+      live.engine = "chrome"; if (SR) listen(); return;
+    }
+    var qs = "model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=vad&vad_silence_threshold_secs=0.5&language_code=en&token=" + encodeURIComponent(tok);
+    var ws = new WebSocket("wss://api.elevenlabs.io/v1/speech-to-text/realtime?" + qs);
+    live.ws = ws; live.seg = 0; live.segSeen = [];
+    ws.onmessage = function (ev) {
+      if (live.closed) return;
+      var msg; try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      var now = performance.now() - live.t0, type = msg.message_type;
+      if (type === "partial_transcript" || type === "committed_transcript") {
+        var words = String(msg.text || "").trim().split(/\s+/).filter(Boolean), seen = live.segSeen;
+        for (var k = 0; k < words.length; k++) if (seen[k] == null) seen[k] = now;
+        if (type === "committed_transcript") {
+          words.forEach(function (w, i) { heard(w, seen[i] != null ? seen[i] : now, live); });
+          live.segSeen = []; live.seg++; live.interim = [];
+          if (live.stopping && live.onEnd) { clearTimeout(live.endT); live.endT = setTimeout(live.onEnd, 700); }
+        } else live.interim = words.map(function (w, i) { return [w, seen[i]]; });
+        paint();
+      } else if (/error|quota|limit|auth/i.test(type || "")) {
+        banner("ElevenLabs: " + (msg.error || msg.message || type));
+      }
+    };
+    ws.onclose = function () { if (live.stopping && live.onEnd) live.onEnd(); };
+    ws.onopen = function () {
+      try {
+        var ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+        var src = ctx.createMediaStreamSource(live.stream), proc = ctx.createScriptProcessor(2048, 1, 1);
+        proc.onaudioprocess = function (e) {
+          if (ws.readyState !== 1 || live.stopping) return;
+          ws.send(JSON.stringify({ message_type: "input_audio_chunk", audio_base_64: b64pcm(e.inputBuffer.getChannelData(0)), sample_rate: 16000 }));
+        };
+        src.connect(proc); proc.connect(ctx.destination);
+        live.actx = ctx; live.proc = proc;
+        $("heard").textContent = "Listening (ElevenLabs live)…";
+      } catch (e) { banner("Audio capture for ElevenLabs failed: " + e.message); }
+    };
+  }
+  function stopScribe(live) {
+    live.stopping = true;
+    $("heard").textContent = "Finishing transcript…";
+    try { if (live.ws && live.ws.readyState === 1) live.ws.send(JSON.stringify({ message_type: "input_audio_chunk", audio_base_64: "", commit: true, sample_rate: 16000 })); } catch (e) { /* ignore */ }
+    setTimeout(function () { try { live.ws && live.ws.close(); } catch (e) { /* ignore */ } try { live.proc && live.proc.disconnect(); live.actx && live.actx.close(); } catch (e) { /* ignore */ } }, 3000);
+  }
   function stop() {
     if (!L) return;
     if (L.counting) { clearInterval(L.cdTimer); $("countdown").hidden = true; L.stream.getTracks().forEach(function (t) { t.stop(); }); L = null; setStartBtn(false); renderPrompter(); return; }
@@ -428,7 +499,7 @@
       finalize(live, endT);
     }
     live.onEnd = fin;
-    try { live.sr.stop(); } catch (e) { /* already stopped */ }
+    if (live.engine === "scribe") stopScribe(live); else { try { live.sr.stop(); } catch (e) { /* already stopped */ } }
     // Chrome can take several seconds to finalize the last phrase after stop(); wait for its
     // onend (up to 8 s) so the closing lines aren't lost.
     $("heard").textContent = "Finishing transcript…";
@@ -729,6 +800,21 @@
   function libSelect(id) { var s = getScript(id); Lib.id = s.id; Lib.draft = clone(s); Lib.dirty = false; Lib.msg = ""; }
   function renderLibrary() {
     var body = $("lib-body"); body.innerHTML = "";
+    // Speech engine settings
+    var engSel = h("select", { class: "x-in", "aria-label": "Speech engine" }, [h("option", { value: "chrome", text: "Chrome (free, can lag)" }), h("option", { value: "scribe", text: "ElevenLabs live (fast, about $0.22 per hour)" })]);
+    engSel.value = ENG.engine;
+    var urlIn = h("input", { class: "x-in", value: ENG.tokenUrl, placeholder: "https://sps-token.<you>.workers.dev", style: "width:26em", "aria-label": "Token service URL" });
+    var passIn = h("input", { class: "x-in", type: "password", value: ENG.pass, placeholder: "Passphrase", style: "width:14em", "aria-label": "Passphrase" });
+    var engMsg = h("span", { class: "fineprint" }), engSave = h("button", { class: "btn x-go", type: "button", text: "Save engine" }), engTest = h("button", { class: "btn", type: "button", text: "Test" });
+    engSave.addEventListener("click", function () { ENG.engine = engSel.value; ENG.tokenUrl = urlIn.value.trim(); ENG.pass = passIn.value; saveEng(); engMsg.textContent = "Saved in this browser."; });
+    engTest.addEventListener("click", async function () {
+      engMsg.textContent = "Testing…";
+      try { var r = await fetch(urlIn.value.trim(), { method: "POST", headers: { "x-studio-pass": passIn.value } }); var j = r.ok ? await r.json() : null; engMsg.textContent = j && j.token ? "Works: ElevenLabs token received." : "Token service answered " + r.status + "."; }
+      catch (e) { engMsg.textContent = "Couldn't reach the token service."; }
+    });
+    body.append(h("h3", { text: "Speech engine" }),
+      h("div", { class: "x-row" }, [engSel, urlIn, passIn, engSave, engTest, engMsg]),
+      h("p", { class: "fineprint", text: "ElevenLabs live sends audio to ElevenLabs for transcription during a take. The URL and passphrase stay in this browser." }));
     if (!Lib.draft || !Store.scripts.some(function (s) { return s.id === Lib.id; })) libSelect(R.scriptId);
     var D = Lib.draft;
     // list
@@ -830,6 +916,7 @@
   }
 
   /* ---------- Controls ---------- */
+  engChip();
   $("start").addEventListener("click", function () { this.blur(); if (L && (L.running || L.counting)) stop(); else start(); });
   $("script-sel").addEventListener("change", function () { if (L) return; R.scriptId = this.value; saveCfg(); renderPrompter(); });
   document.querySelectorAll("#modes .btn").forEach(function (b) {
