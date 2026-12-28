@@ -70,10 +70,14 @@
     return [String(n)];
   }
   function simple(w) { return w.toLowerCase().replace(/[’‘]/g, "'").replace(/[^a-z0-9'\- ]/g, ""); }
+  // Words Chrome reliably mishears for this speaker; mapped to the script's spelling.
+  var ALIAS = { kappas: "cappis", kappa: "cappis", kappes: "cappis", capus: "cappis", cappus: "cappis", capis: "cappis", j: "jay" };
   function norm(w) {
-    var out = [];
+    var out = [], tm = String(w).match(/^(\d{1,2}):(\d{2})(?:\s*[ap]\.?m\.?)?[.,!?]?$/i);
+    if (tm) { out = nw(parseInt(tm[1], 10)); if (+tm[2]) out = out.concat(nw(parseInt(tm[2], 10))); return out; } // "3:00" -> three
     simple(w).replace(/'/g, "").split(/[-\s]+/).forEach(function (p) {
       if (!p) return;
+      if (ALIAS[p]) { out.push(ALIAS[p]); return; }
       if (/^\d+$/.test(p)) out = out.concat(nw(parseInt(p, 10)));
       else out.push(p);
     });
@@ -91,6 +95,7 @@
   function sim(a, b) {
     if (a === b) return true;
     var m = Math.min(a.length, b.length), M = Math.max(a.length, b.length);
+    if (m === 3 && M === 3) return a.slice(0, 2) === b.slice(0, 2) && lev(a, b) <= 1; // led/let
     if (m < 4 || M - m > 2) return false;
     return lev(a, b) <= (M >= 7 ? 2 : 1);
   }
@@ -278,6 +283,7 @@
   function insAt(live) { return live.p < live.E.length ? live.E[live.p].t : live.toks.length; }
   function heard(raw, t, live) {
     live = live || L;
+    if (live.lastT != null && t < live.lastT) t = live.lastT; live.lastT = t; // Chrome revisions can reorder word times
     var subs = norm(raw), entry = [raw, Math.round(t), -1, insAt(live)];
     live.spoken.push(entry);
     subs.forEach(function (w) {
