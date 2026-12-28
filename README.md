@@ -9,3 +9,6 @@ Voice-follow prompter, take recorder and take reports for rehearsing talks. Firs
 - Uses Chrome's Web Speech API (`webkitSpeechRecognition`) and MediaRecorder.
 
 Roadmap: AI critic + Q&A drill, per-beat goal check, ElevenLabs read in Jay's voice, pocket card export, cold-open drill.
+
+## Changelog
+- v1.1 (Dec 28, 2026): follow tracker rewrite. v1 jumped ahead on any single misheard word and struck out everything it skipped, which also moved the beat clock into the wrong beat. Far jumps now need a confirming next word; confirmed backward jumps count as restarts and un-strike; beat starts stay in order. Old takes can be re-scored from History. Added Export/Import of takes (JSON). `tests/align-sim.js` checks the tracker on simulated noisy reads.

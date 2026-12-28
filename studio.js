@@ -242,38 +242,81 @@
     $("blankname").textContent = b.name;
   }
 
-  function step(E, p, w) {
-    var sw = STOPSUB.has(w), win = sw ? 3 : 25, j;
-    for (j = p; j < Math.min(E.length, p + win); j++) if (sim(E[j].s, w)) return { k: "f", j: j };
-    if (!sw) for (j = p - 1; j >= Math.max(0, p - 8); j--) if (sim(E[j].s, w)) return { k: "b", j: j };
-    return { k: "a" };
+  /* ---------- Follow / alignment (v1.1) ----------
+     Why: v1 jumped forward on ANY single content word up to 25 slots ahead and marked
+     everything in between as skipped. One misheard or repeated word ("chair", "value")
+     struck out whole sections and moved the beat clock. v1.1 rules:
+       - local match (next 3-4 slots) commits immediately;
+       - a farther jump (forward or back, up to 80 slots) is only a CANDIDATE until the
+         next heard word(s) also match in sequence (1 confirmation, 2 if > 30 ahead);
+       - an unconfirmed candidate is dropped and treated as an added word;
+       - a confirmed backward jump is a restart: it un-strikes words after it.
+     alignStep() is pure on {p, pend}, so live follow, interim preview and re-scoring of
+     saved takes all share it. */
+  function alignStep(st, w, E) {
+    var sw = STOPSUB.has(w), j, lim;
+    if (st.pend.length) {
+      var last = st.pend[st.pend.length - 1].j;
+      for (j = last + 1; j < Math.min(E.length, last + 4); j++) if (sim(E[j].s, w)) {
+        st.pend.push({ j: j });
+        if (st.pend.length >= (st.far ? 3 : 2)) { var c = st.pend; st.pend = []; return { commit: c, back: st.back }; }
+        return { hold: true };
+      }
+      var dropped = st.pend; st.pend = [];
+      var r2 = alignStep(st, w, E); r2.dropped = dropped; return r2;
+    }
+    lim = Math.min(E.length, st.p + (sw ? 3 : 4));
+    for (j = st.p; j < lim; j++) if (sim(E[j].s, w)) return { commit: [{ j: j }], back: false };
+    if (sw || w.length < 3) return { add: true };
+    for (j = lim; j < Math.min(E.length, st.p + 80); j++) if (sim(E[j].s, w)) { st.pend = [{ j: j }]; st.back = false; st.far = j - st.p > 30; return { hold: true }; }
+    for (j = st.p - 1; j >= Math.max(0, st.p - 80); j--) if (sim(E[j].s, w)) { st.pend = [{ j: j }]; st.back = true; st.far = false; return { hold: true }; }
+    return { add: true };
   }
-  function heard(raw, t) {
-    var subs = norm(raw), tok = -1, ins = L.p < L.E.length ? L.E[L.p].t : L.toks.length;
+  function newLive(S, toks, E) {
+    return { S: S, toks: toks, E: E, p: 0, pend: [], pendRefs: [], back: false, far: false, m: new Uint8Array(E.length), mt: [], spoken: [], enter: [0], restarts: 0 };
+  }
+  function insAt(live) { return live.p < live.E.length ? live.E[live.p].t : live.toks.length; }
+  function heard(raw, t, live) {
+    live = live || L;
+    var subs = norm(raw), entry = [raw, Math.round(t), -1, insAt(live)];
+    live.spoken.push(entry);
     subs.forEach(function (w) {
-      var r = step(L.E, L.p, w);
-      if (r.k === "a") return;
-      if (r.k === "f") { for (var j = L.p; j < r.j; j++) if (L.m[j] !== 1) L.m[j] = 2; }
-      else if (!L.inRestart) { L.restarts++; L.inRestart = true; }
-      if (r.k === "f") L.inRestart = false;
-      L.m[r.j] = 1; if (L.mt[r.j] == null) L.mt[r.j] = t;
-      L.p = r.j + 1;
-      var ti = L.E[r.j].t; if (tok < 0) tok = ti;
-      var b = L.toks[ti].beat; if (L.enter[b] == null) L.enter[b] = t;
+      var r = alignStep(live, w, live.E);
+      if (r.dropped) live.pendRefs = [];
+      if (r.hold) { live.pendRefs.push(entry); return; }
+      if (r.add) return;
+      var refs = live.pendRefs.concat([entry]); live.pendRefs = [];
+      r.commit.forEach(function (c, i) {
+        if (i === 0 && r.back) {
+          live.restarts++;
+          for (var k = c.j; k < live.E.length; k++) if (live.m[k] === 2) live.m[k] = 0;
+          var nb = live.toks[live.E[c.j].t].beat;
+          for (var q = nb + 1; q < live.enter.length; q++) live.enter[q] = null;
+        } else {
+          for (var j = live.p; j < c.j; j++) if (live.m[j] !== 1) live.m[j] = 2;
+        }
+        live.m[c.j] = 1; if (live.mt[c.j] == null) live.mt[c.j] = t;
+        live.p = c.j + 1;
+        var ti = live.E[c.j].t, ref = refs[Math.min(i, refs.length - 1)];
+        if (ref && ref[2] < 0) { ref[2] = ti; ref[3] = -1; }
+        var b = live.toks[ti].beat; if (live.enter[b] == null) live.enter[b] = t;
+      });
     });
-    L.spoken.push([raw, Math.round(t), tok, tok < 0 ? ins : -1]);
   }
   function tentative(items) {
-    var p = L.p, set = {};
-    items.forEach(function (it) { norm(it[0]).forEach(function (w) { var r = step(L.E, p, w); if (r.k === "f") { set[L.E[r.j].t] = 1; p = r.j + 1; } }); });
-    return { p: p, set: set };
+    var st = { p: L.p, pend: L.pend.slice(), back: L.back, far: L.far }, set = {};
+    items.forEach(function (it) { norm(it[0]).forEach(function (w) {
+      var r = alignStep(st, w, L.E);
+      if (r.commit) r.commit.forEach(function (c) { set[L.E[c.j].t] = 1; st.p = c.j + 1; });
+    }); });
+    return { p: st.p, set: set };
   }
   function tokState(t, m) {
     var n = 0, k = 0;
     for (var j = t.s0; j < t.s0 + t.subs.length; j++) { if (m[j] === 1) n++; else if (m[j] === 2) k++; }
     return n > 0 && n * 2 >= t.subs.length ? 1 : (k > 0 || n > 0) ? 2 : 0;
   }
-  function curBeat() { var c = 0; L.enter.forEach(function (v, i) { if (v != null) c = i; }); return c; }
+  function curBeat() { if (!L.p) return 0; var b = L.toks[L.E[L.p - 1].t].beat; if (L.enter[b] == null) L.enter[b] = performance.now() - L.t0; return b; }
   function paint() {
     var tv = tentative(L.interim), cur = tv.p < L.E.length ? L.E[tv.p].t : -1;
     L.toks.forEach(function (t) {
@@ -292,7 +335,10 @@
     var target = t.el.offsetParent ? t.el : P.beatEls[t.beat];
     if (!target) return;
     var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    pr.scrollTo({ top: target.offsetTop - pr.clientHeight / 2 + target.offsetHeight / 2, behavior: reduce ? "auto" : "smooth" });
+    var top = target.offsetTop - pr.clientHeight / 2 + target.offsetHeight / 2;
+    if (P.lastTop != null && Math.abs(P.lastTop - top) < 4) return; // same line: don't restart the scroll
+    P.lastTop = top;
+    pr.scrollTo({ top: top, behavior: reduce ? "auto" : "smooth" });
   }
   function tick() {
     if (!L) return;
@@ -319,8 +365,7 @@
     catch (e) { banner(e && e.name === "NotAllowedError" ? "Microphone permission was blocked." : "No microphone could be opened."); return; }
     renderPrompter();
     var S = P.S;
-    L = { S: S, toks: P.toks, E: P.E, p: 0, m: new Uint8Array(P.E.length), mt: [], spoken: [], interim: [], seen: {}, done: {}, enter: [0],
-      restarts: 0, sess: 0, counting: true, running: false, stream: stream, chunks: [], mode: R.mode, lastCur: 0 };
+    L = Object.assign(newLive(S, P.toks, P.E), { interim: [], seen: {}, done: {}, sess: 0, counting: true, running: false, stream: stream, chunks: [], mode: R.mode, lastCur: 0 });
     setStartBtn(true);
     var cd = $("countdown"), n = 3; cd.hidden = false; cd.textContent = "3";
     L.cdTimer = setInterval(function () {
@@ -347,7 +392,7 @@
         var r = ev.results[i], key = sess + ":" + i, words = r[0].transcript.trim().split(/\s+/).filter(Boolean);
         var seen = live.seen[key] || (live.seen[key] = []);
         for (var k = 0; k < words.length; k++) if (seen[k] == null) seen[k] = now;
-        if (r.isFinal) { if (!live.done[key]) { live.done[key] = 1; words.forEach(function (w, k) { heard(w, seen[k] != null ? seen[k] : now); }); } }
+        if (r.isFinal) { if (!live.done[key]) { live.done[key] = 1; words.forEach(function (w, k) { heard(w, seen[k] != null ? seen[k] : now, live); }); } }
         else words.forEach(function (w, k) { interim.push([w, seen[k]]); });
       }
       live.interim = interim; paint();
@@ -370,7 +415,7 @@
     live.running = false; clearInterval(live.timer); setStartBtn(false);
     function fin() {
       if (finished) return; finished = true; live.closed = true;
-      live.interim.forEach(function (it) { heard(it[0], it[1] != null ? it[1] : endT); }); live.interim = [];
+      live.interim.forEach(function (it) { heard(it[0], it[1] != null ? it[1] : endT, live); }); live.interim = [];
       finalize(live, endT);
     }
     live.onEnd = fin;
@@ -392,7 +437,7 @@
     else if (key === "ArrowLeft") t = Math.max(0, cur - 1);
     else if (key === "ArrowDown") { var pa = toks[cur].para; t = toks.findIndex(function (x) { return x.para > pa; }); if (t < 0) t = toks.length - 1; }
     else if (key === "ArrowUp") { var pb = toks[cur].para, first = toks.findIndex(function (x) { return x.para === pb; }); t = first < cur ? first : Math.max(0, toks.findIndex(function (x) { return x.para === toks[Math.max(0, first - 1)].para; })); }
-    L.p = toks[t].s0;
+    L.p = toks[t].s0; L.pend = []; L.pendRefs = [];
     var b = toks[t].beat; if (L.enter[b] == null) L.enter[b] = performance.now() - L.t0;
     paint();
   }
@@ -411,13 +456,23 @@
     }
     return { f: f, total: total };
   }
-  function finalize(live, endT) {
+  // score(): turns an aligned live state into report fields. Shared by finalize and rescore.
+  function score(live, endT) {
     var toks = live.toks, S = live.S, total = endT / 1000;
     var marks = toks.map(function (t) { var s = tokState(t, live.m); return s === 1 ? "s" : s === 2 ? "k" : "-"; }).join("");
     var times = toks.map(function (t) { var best = null; for (var j = t.s0; j < t.s0 + t.subs.length; j++) if (live.m[j] === 1 && live.mt[j] != null && (best == null || live.mt[j] < best)) best = live.mt[j]; return best == null ? null : Math.round(best); });
-    var starts = S.beats.map(function (b, bi) {
-      if (bi === 0) return 0;
-      var m = null; toks.forEach(function (t, i) { if (t.beat === bi && marks[i] === "s" && times[i] != null && (m == null || times[i] < m)) m = times[i]; }); return m;
+    // Beat start = first spoken word of the beat that is followed by another spoken word of
+    // the same beat, and not earlier than the previous beat's start (keeps beats in order).
+    var starts = [], prev = 0;
+    S.beats.forEach(function (b, bi) {
+      if (bi === 0) { starts.push(0); return; }
+      var m = null;
+      toks.forEach(function (t, i) {
+        if (t.beat !== bi || marks[i] !== "s" || times[i] == null || times[i] < prev) return;
+        var n = toks[i + 1]; if (!n || n.beat !== bi || marks[i + 1] !== "s") return;
+        if (m == null || times[i] < m) m = times[i];
+      });
+      starts.push(m); if (m != null) prev = m;
     });
     var beats = S.beats.map(function (b, bi) {
       var st = starts[bi]; if (st == null) return { name: b.name, target: b.target, actual: 0, words: 0 };
@@ -428,18 +483,31 @@
     var pz = { honored: 0, total: 0 };
     toks.forEach(function (t, i) { if (t.pause && toks[i + 1]) { pz.total++; if (times[i] != null && times[i + 1] != null && times[i + 1] - times[i] >= 500) pz.honored++; } });
     var fl = countFillers(live.spoken), spokenN = marks.split("").filter(function (c) { return c === "s"; }).length;
-    var take = {
-      id: uid("t"), scriptId: S.id, scriptTitle: S.title, date: new Date().toISOString(), mode: live.mode, target: S.target,
+    return {
       total: Math.round(total * 10) / 10, wpm: total > 0 ? Math.round(live.spoken.length / (total / 60)) : 0,
       accuracy: toks.length ? Math.round((spokenN / toks.length) * 100) : 0, fillers: fl.f, fillerTotal: fl.total,
-      restarts: live.restarts, pauses: pz, beats: beats, marks: marks, times: times, spoken: live.spoken,
-      snap: { paragraphs: S.paragraphs, beats: S.beats }
+      restarts: live.restarts, pauses: pz, beats: beats, marks: marks, times: times, spoken: live.spoken
     };
+  }
+  function finalize(live, endT) {
+    var S = live.S;
+    var take = Object.assign({ id: uid("t"), scriptId: S.id, scriptTitle: S.title, date: new Date().toISOString(), mode: live.mode, target: S.target, tracker: "1.1" },
+      score(live, endT), { snap: { id: S.id, title: S.title, paragraphs: S.paragraphs, beats: S.beats } });
     live.takeId = take.id; if (live.audioUrl) Store.audio[take.id] = live.audioUrl;
     L = null;
     Store.takes.unshift(take);
     renderReport(take); show("report"); renderPrompter();
     persist("save_take", { id: take.id, script_id: S.id, data: takeData(take) });
+  }
+  // rescore(): replays a saved take's heard words (with their times) through the current
+  // tracker, so older takes get the fixed alignment without re-recording.
+  function rescore(take) {
+    if (!take.v1 && take.tracker !== "1.1") take.v1 = { marks: take.marks, beats: take.beats, accuracy: take.accuracy, restarts: take.restarts };
+    var snap = Object.assign({ id: take.scriptId, title: take.scriptTitle }, take.snap), B = build(snap), live = newLive(snap, B.toks, B.E);
+    (take.spoken || []).forEach(function (s) { heard(s[0], s[1], live); });
+    Object.assign(take, score(live, take.total * 1000), { tracker: "1.1", rescored: new Date().toISOString() });
+    persist("save_take", { id: take.id, script_id: take.scriptId, data: takeData(take) });
+    return take;
   }
   function takeData(t) { var d = Object.assign({}, t); delete d.id; delete d.scriptId; delete d.created; return d; }
 
@@ -460,6 +528,9 @@
     $("rp-title").textContent = fmt(take.total) + " against " + fmt(take.target) + " (" + sgn(over) + "), " + take.accuracy + "% of the words.";
     body.hidden = false; body.innerHTML = "";
 
+    var rsb = h("button", { class: "btn", type: "button", text: take.tracker === "1.1" ? "Re-score" : "Re-score with fixed tracker" });
+    rsb.addEventListener("click", function () { rescore(take); renderReport(take); });
+    body.append(h("div", { class: "x-row" }, [rsb, h("span", { class: "fineprint", text: take.v1 ? "Re-scored with tracker 1.1. Before: " + take.v1.accuracy + "% of words, " + take.v1.restarts + " restarts." : (take.tracker === "1.1" ? "Tracker 1.1" : "Scored with tracker 1.0, which could strike out whole sections.") })]));
     body.append(h("section", { class: "stats" }, [
       stat(fmt(take.total), "Total vs " + fmt(take.target)), stat(String(take.wpm), "Words per minute"),
       stat(take.accuracy + "%", "Script words spoken"), stat(String(take.fillerTotal), "Fillers")
@@ -540,14 +611,41 @@
   }
 
   /* ---------- History ---------- */
+  /* Export / import: takes live in this browser on the GitHub Pages copy, so export is how a
+     take gets to Skull (Hark) or another browser. */
+  function histTools() {
+    var box = $("hist-tools"); if (!box || box.dataset.ready) return; box.dataset.ready = "1";
+    var ex = h("button", { class: "btn", type: "button", text: "Export takes (.json)" }),
+      imp = h("input", { type: "file", accept: ".json,application/json", "aria-label": "Import takes" }),
+      msg = h("span", { class: "fineprint" });
+    ex.addEventListener("click", function () {
+      var blob = new Blob([JSON.stringify({ app: "speaking-practice-studio", exported: new Date().toISOString(), takes: Store.takes, scripts: Store.scripts }, null, 1)], { type: "application/json" });
+      var a = h("a", { href: URL.createObjectURL(blob), download: "sps-takes-" + new Date().toISOString().slice(0, 10) + ".json" }); document.body.append(a); a.click(); a.remove();
+      msg.textContent = "Saved " + Store.takes.length + " takes.";
+    });
+    imp.addEventListener("change", function () {
+      var f = imp.files && imp.files[0]; if (!f) return;
+      f.text().then(function (txt) {
+        var d = JSON.parse(txt), n = 0;
+        (d.takes || []).forEach(function (t) { if (!Store.takes.some(function (x) { return x.id === t.id; })) { Store.takes.push(t); n++; } });
+        Store.takes.sort(function (a, b) { return a.date < b.date ? 1 : -1; });
+        lsSave(); msg.textContent = "Imported " + n + " takes."; renderHistory();
+      }).catch(function () { msg.textContent = "That file couldn't be read."; });
+    });
+    box.append(ex, h("label", { text: "Import" }), imp, msg);
+  }
+
   var chart = null;
   function renderHistory() {
     var tb = $("hist-rows"), takes = Store.takes;
     tb.innerHTML = "";
     $("hist-sub").textContent = takes.length ? takes.length + " take" + (takes.length > 1 ? "s" : "") : "";
+    histTools();
     if (!takes.length) tb.append(h("tr", null, [h("td", { colspan: "8", class: "muted", text: "No takes yet. Record one in Rehearse." })]));
     takes.forEach(function (t) {
       var open = h("button", { class: "btn", type: "button", text: "Open" }), del = h("button", { class: "btn", type: "button", text: "Delete" });
+      var rs = h("button", { class: "btn", type: "button", text: t.tracker === "1.1" ? "Re-score" : "Re-score (fixed tracker)" });
+      rs.addEventListener("click", function () { rescore(t); renderHistory(); renderReport(t); show("report"); });
       open.addEventListener("click", function () { renderReport(t); show("report"); });
       del.addEventListener("click", function () {
         if (del.dataset.armed !== "1") { del.dataset.armed = "1"; del.textContent = "Sure? Delete"; setTimeout(function () { del.dataset.armed = ""; del.textContent = "Delete"; }, 3000); return; }
@@ -561,7 +659,7 @@
         h("td", { text: t.scriptTitle }), h("td", { text: MODES[t.mode] || t.mode }),
         h("td", { class: "num" }, [lamp(r), fmt(t.total)]), h("td", { class: "num", text: String(t.wpm) }),
         h("td", { class: "num", text: t.accuracy + "%" }), h("td", { class: "num", text: String(t.fillerTotal) }),
-        h("td", null, [h("span", { class: "x-row" }, [open, del])])]));
+        h("td", null, [h("span", { class: "x-row" }, [open, rs, del])])]));
     });
     var fig = $("hist-chart-fig"); fig.hidden = takes.length < 1;
     if (!window.Chart || !takes.length) return;
