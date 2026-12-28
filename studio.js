@@ -349,6 +349,9 @@
   function tick() {
     if (!L) return;
     var now = performance.now() - L.t0, cb = curBeat(), S = L.S;
+    // Auto-end: last script word heard and 4 s of quiet since the last word.
+    var lastW = L.spoken.length ? L.spoken[L.spoken.length - 1][1] : 0;
+    if (L.p >= L.E.length - 2 && L.spoken.length && now - lastW > 4000 && !L.interim.length) { stop(); return; }
     var bs = (now - L.enter[cb]) / 1000;
     setClocks(now / 1000, cb, bs);
     var segs = $("strip").children;
@@ -463,7 +466,14 @@
     return { f: f, total: total };
   }
   // score(): turns an aligned live state into report fields. Shared by finalize and rescore.
-  function score(live, endT) {
+  // Trailing silence: the take ends at the last heard word (+0.8 s), not when Esc was pressed.
+  var TAIL_MS = 800;
+  function speechEnd(live, endT) {
+    var last = live.spoken.length ? live.spoken[live.spoken.length - 1][1] : null;
+    return last != null && endT - last > 2000 ? last + TAIL_MS : endT;
+  }
+  function score(live, pressedT) {
+    var endT = speechEnd(live, pressedT);
     var toks = live.toks, S = live.S, total = endT / 1000;
     var marks = toks.map(function (t) { var s = tokState(t, live.m); return s === 1 ? "s" : s === 2 ? "k" : "-"; }).join("");
     var times = toks.map(function (t) { var best = null; for (var j = t.s0; j < t.s0 + t.subs.length; j++) if (live.m[j] === 1 && live.mt[j] != null && (best == null || live.mt[j] < best)) best = live.mt[j]; return best == null ? null : Math.round(best); });
@@ -492,7 +502,8 @@
     return {
       total: Math.round(total * 10) / 10, wpm: total > 0 ? Math.round(live.spoken.length / (total / 60)) : 0,
       accuracy: toks.length ? Math.round((spokenN / toks.length) * 100) : 0, fillers: fl.f, fillerTotal: fl.total,
-      restarts: live.restarts, pauses: pz, beats: beats, marks: marks, times: times, spoken: live.spoken
+      restarts: live.restarts, pauses: pz, beats: beats, marks: marks, times: times, spoken: live.spoken,
+      pressed: Math.round(pressedT / 100) / 10, trimmed: Math.round((pressedT - endT) / 100) / 10
     };
   }
   function finalize(live, endT) {
@@ -511,7 +522,7 @@
     if (!take.v1 && take.tracker !== "1.1") take.v1 = { marks: take.marks, beats: take.beats, accuracy: take.accuracy, restarts: take.restarts };
     var snap = Object.assign({ id: take.scriptId, title: take.scriptTitle }, take.snap), B = build(snap), live = newLive(snap, B.toks, B.E);
     (take.spoken || []).forEach(function (s) { heard(s[0], s[1], live); });
-    Object.assign(take, score(live, take.total * 1000), { tracker: "1.1", rescored: new Date().toISOString() });
+    Object.assign(take, score(live, (take.pressed || take.total) * 1000), { tracker: "1.1", rescored: new Date().toISOString() });
     persist("save_take", { id: take.id, script_id: take.scriptId, data: takeData(take) });
     return take;
   }
@@ -536,6 +547,7 @@
 
     var rsb = h("button", { class: "btn", type: "button", text: take.tracker === "1.1" ? "Re-score" : "Re-score with fixed tracker" });
     rsb.addEventListener("click", function () { rescore(take); renderReport(take); });
+    if (take.trimmed > 0) body.append(h("p", { class: "fineprint", text: "Timed to your last word: trimmed " + take.trimmed + " s of silence before you pressed stop." }));
     body.append(h("div", { class: "x-row" }, [rsb, h("span", { class: "fineprint", text: take.v1 ? "Re-scored with tracker 1.1. Before: " + take.v1.accuracy + "% of words, " + take.v1.restarts + " restarts." : (take.tracker === "1.1" ? "Tracker 1.1" : "Scored with tracker 1.0, which could strike out whole sections.") })]));
     body.append(h("section", { class: "stats" }, [
       stat(fmt(take.total), "Total vs " + fmt(take.target)), stat(String(take.wpm), "Words per minute"),
