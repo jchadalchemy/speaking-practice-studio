@@ -429,7 +429,10 @@
     }
     live.onEnd = fin;
     try { live.sr.stop(); } catch (e) { /* already stopped */ }
-    setTimeout(fin, 1500);
+    // Chrome can take several seconds to finalize the last phrase after stop(); wait for its
+    // onend (up to 8 s) so the closing lines aren't lost.
+    $("heard").textContent = "Finishing transcript…";
+    setTimeout(fin, 8000);
     if (live.rec && live.rec.state !== "inactive") {
       live.rec.onstop = function () {
         var url = URL.createObjectURL(new Blob(live.chunks, { type: live.rec.mimeType || "audio/webm" }));
