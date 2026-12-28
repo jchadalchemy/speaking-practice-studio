@@ -201,7 +201,7 @@
   var cfg = lsGet("sps-cfg") || {};
   var R = { scriptId: cfg.scriptId || SEED.id, mode: cfg.mode || "full", fs: cfg.fs || 40 };
   // Speech engine settings (kept in this browser only; the passphrase never goes in the repo).
-  var ENG = Object.assign({ engine: "chrome", tokenUrl: "", pass: "" }, lsGet("sps-engine") || {});
+  var ENG = Object.assign({ engine: "scribe", tokenUrl: "https://sps-token.jay-cappis.workers.dev/", pass: "" }, lsGet("sps-engine") || {});
   function saveEng() { try { localStorage.setItem("sps-engine", JSON.stringify(ENG)); } catch (e) { /* ignore */ } engChip(); }
   function engChip() { var c = $("eng-chip"); if (c) c.textContent = ENG.engine === "scribe" ? "Engine: ElevenLabs live" : "Engine: Chrome"; }
   function saveCfg() { try { localStorage.setItem("sps-cfg", JSON.stringify({ scriptId: R.scriptId, mode: R.mode, fs: R.fs })); } catch (e) { /* ignore */ } }
